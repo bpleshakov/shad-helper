@@ -12,6 +12,12 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+ALLOWED_MODELS = ("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra")
+ALLOWED_REASONING_EFFORTS = ("low", "medium", "high")
+MODEL_CATALOG = [{"slug": model, "visibility": "list"} for model in ALLOWED_MODELS] + [
+    {"slug": "hidden", "visibility": "hide"},
+]
+
 
 def _completed(text="{}"):
     return {"type": "response.completed", "response": {"status": "completed", "output": [
@@ -65,8 +71,7 @@ def _client_module():
             calls.append(("GET", url, kwargs))
             if module.network_error is not None:
                 raise module.network_error
-            return _Response(catalog={"models": [{"slug": "gpt-6-astra", "visibility": "list"},
-                {"slug": "hidden", "visibility": "hide"}]})
+            return _Response(catalog={"models": MODEL_CATALOG})
 
         def stream(self, method, url, **kwargs):
             calls.append((method, url, kwargs))
@@ -105,15 +110,17 @@ def _client_module():
 class ClientStdlibTests(unittest.TestCase):
     def test_explicit_model_override_is_preserved(self):
         module, calls = _client_module()
-        client = module.PlanClient(Path("auth-state"), model="custom-model")
-        client._available_models = ["custom-model"]
+        override = next(model for model in ALLOWED_MODELS if model != module.DEFAULT_MODEL)
+        client = module.PlanClient(Path("auth-state"), model=override)
+        client._available_models = [override]
 
         self.assertEqual(client.complete("Instructions", "Text"), {})
 
         self.assertEqual(len(calls), 1)
         body = json.loads(calls[0][2]["content"])
-        self.assertEqual(body["model"], "custom-model")
-        self.assertEqual(body["reasoning"], {"effort": "max"})
+        self.assertEqual(body["model"], override)
+        self.assertEqual(body["reasoning"], {"effort": module.DEFAULT_REASONING_EFFORT})
+        self.assertIn(body["reasoning"]["effort"], ALLOWED_REASONING_EFFORTS)
 
     def test_request_recorder_receives_the_sent_body_without_credentials(self):
         module, calls = _client_module()
@@ -172,7 +179,7 @@ class ClientStdlibTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(len(module.client_options), 1)
         self.assertEqual(module.client_options[0]["proxy"], proxy)
-        client._available_models = ["gpt-6-astra"]
+        client._available_models = list(ALLOWED_MODELS)
         with self.assertRaisesRegex(module.PlanAccessError, "connection was interrupted"):
             client.complete("Instructions", "Text")
         self.assertEqual([item[0] for item in calls], ["GET", "POST"])
@@ -233,7 +240,7 @@ class ClientStdlibTests(unittest.TestCase):
         with self.assertRaisesRegex(module.PlanAccessError, "unavailable"):
             client.complete("Instructions", "Text")
         self.assertEqual(calls, [])
-        client._available_models = ["gpt-6-astra"]
+        client._available_models = list(ALLOWED_MODELS)
         for output, message in [("not JSON", "invalid JSON"), ("[]", "JSON object")]:
             module.response_events = [_completed(output)]
             with self.subTest(output=output), self.assertRaisesRegex(module.ResponseError, message):
@@ -273,8 +280,7 @@ if _FULL_DEPS:
             requests.append(request)
             assert request.headers["Authorization"] == "Bearer test-plan-token"
             if request.url.path == "/v1/models":
-                return httpx.Response(200, json={"models": models if models is not None else [
-                    {"slug": "gpt-6-astra", "visibility": "list"}, {"slug": "hidden", "visibility": "hide"}]})
+                return httpx.Response(200, json={"models": MODEL_CATALOG if models is None else models})
             assert str(request.url) == "https://api.openai.com/v1/responses"
             return httpx.Response(status, text=stream, headers={"content-type": "text/event-stream"})
 
@@ -330,8 +336,10 @@ if _FULL_DEPS:
         client, requests = client_for(tmp_path, sse({"type": "response.output_text.delta", "delta": '{"notes":'}, completed('{"notes":"Привет"}')))
         assert client.complete("Return notes JSON.", "Lecture text.", schema) == {"notes": "Привет"}
         body = json.loads(requests[-1].content)
-        assert body["model"] == "gpt-6-astra"
-        assert body["reasoning"] == {"effort": "max"}
+        assert body["model"] == openai_client.DEFAULT_MODEL
+        assert body["model"] in ALLOWED_MODELS
+        assert body["reasoning"] == {"effort": openai_client.DEFAULT_REASONING_EFFORT}
+        assert body["reasoning"]["effort"] in ALLOWED_REASONING_EFFORTS
         assert body["store"] is False and body["stream"] is True
         assert body["instructions"] == "Return notes JSON."
         assert isinstance(body["input"], list)
@@ -339,7 +347,7 @@ if _FULL_DEPS:
         assert body["input"][0]["content"] == [{"type": "input_text", "text": "Lecture text."}]
         assert body["text"]["format"]["schema"] == schema
         assert not set(body) & {"tools", "max_output_tokens", "previous_response_id", "background", "temperature"}
-        assert client.models() == ["gpt-6-astra"]
+        assert client.models() == list(ALLOWED_MODELS)
 
 
     @pytest.mark.parametrize("size", [12, 63])
@@ -357,7 +365,8 @@ if _FULL_DEPS:
 
         assert client.complete("Create cards.", "PDF order.", schema, pdf=pdf) == {"cards": []}
 
-        expected = {"model": "gpt-6-astra", "reasoning": {"effort": "max"},
+        expected = {"model": openai_client.DEFAULT_MODEL,
+            "reasoning": {"effort": openai_client.DEFAULT_REASONING_EFFORT},
             "instructions": "Create cards.", "input": [{"role": "user", "content": [
                 {"type": "input_text", "text": "PDF order."},
                 {"type": "input_file", "filename": pdf.name,
@@ -423,7 +432,7 @@ if _FULL_DEPS:
             assert request.headers["Authorization"] == "Bearer private-plan-token"
             events.append(("transport", request.method))
             if request.method == "GET":
-                return httpx.Response(200, json={"models": [{"slug": "gpt-6-astra", "visibility": "list"}]})
+                return httpx.Response(200, json={"models": MODEL_CATALOG})
             return httpx.Response(200, text=sse(completed("{}")))
 
         client = PlanClient(tmp_path, proxy="http://private-proxy:8080", transport=httpx.MockTransport(handle),
@@ -432,7 +441,8 @@ if _FULL_DEPS:
         assert events == [("token", None), ("record", "GET"), ("transport", "GET"),
             ("token", None), ("record", "POST"), ("transport", "POST")]
         body = json.loads(records[-1][2])
-        assert body == {"model": "gpt-6-astra", "reasoning": {"effort": "max"},
+        assert body == {"model": openai_client.DEFAULT_MODEL,
+            "reasoning": {"effort": openai_client.DEFAULT_REASONING_EFFORT},
             "instructions": "Return notes JSON.",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "Лекция."}]}],
             "store": False, "stream": True, "text": {"format": {"type": "json_schema",
@@ -446,7 +456,7 @@ if _FULL_DEPS:
     def test_recorder_failure_blocks_unrecorded_network_request(tmp_path, method, error):
         client, requests = client_for(tmp_path, sse(completed("{}")))
         if method == "POST":
-            client._available_models = ["gpt-6-astra"]
+            client._available_models = list(ALLOWED_MODELS)
 
         def fail_record(recorded_method, url, payload):
             assert recorded_method == method
@@ -470,7 +480,7 @@ if _FULL_DEPS:
         client = PlanClient(tmp_path, transport=httpx.MockTransport(fail), token_provider=lambda: "token",
             request_recorder=lambda *args: records.append(args))
         if method == "POST":
-            client._available_models = ["gpt-6-astra"]
+            client._available_models = list(ALLOWED_MODELS)
         with pytest.raises(PlanAccessError):
             client.complete("Instructions", "Lecture text")
         assert len(records) == 1
@@ -558,7 +568,7 @@ if _FULL_DEPS:
     def test_http_eligibility_error_retains_code_and_request_id(tmp_path):
         def handle(request):
             if request.url.path.endswith("models"):
-                return httpx.Response(200, json={"models": [{"slug": "gpt-6-astra", "visibility": "list"}]})
+                return httpx.Response(200, json={"models": MODEL_CATALOG})
             return httpx.Response(403, json={"error": {"code": "subscription_sharing_user_not_eligible"}}, headers={"x-request-id": "request-1"})
 
         client = PlanClient(tmp_path, transport=httpx.MockTransport(handle), token_provider=lambda: "token")

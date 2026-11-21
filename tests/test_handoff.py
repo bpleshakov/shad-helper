@@ -5,6 +5,7 @@ import pytest
 
 from shad_helper import notes
 from shad_helper.jobs import read_json, write_json
+from shad_helper.schemas import LectureNotes
 
 
 def evidence():
@@ -13,7 +14,7 @@ def evidence():
 
 
 @pytest.mark.parametrize("mode", ["import", "automatic"])
-def test_success_saves_handoff_and_run_archive_without_opening_network(tmp_path, monkeypatch, mode):
+def test_success_saves_current_handoff_without_opening_network(tmp_path, monkeypatch, mode):
     data = evidence()
     data["media"]["duration"] = 900
     write_json(tmp_path / "evidence.json", data)
@@ -42,11 +43,11 @@ def test_success_saves_handoff_and_run_archive_without_opening_network(tmp_path,
     assert export.call_args.args[0] == tmp_path
     assert export.call_args.args[1] == data
     assert read_json(folder / "inputs/ch001/context.json")["segments"] == data["segments"]
-    runs = list((folder / "runs").iterdir())
-    assert len(runs) == 1
-    assert read_json(runs[0] / "run.json") == {"mode": mode, "status": "completed", "rebuild": False}
-    for relative in ("response-schema.json", "ch001/context.json", "ch001/prompt.txt"):
-        assert (runs[0] / "inputs" / relative).read_bytes() == (folder / "inputs" / relative).read_bytes()
+    assert read_json(folder / "run.json") == {"mode": mode, "status": "completed", "rebuild": False}
+    assert read_json(folder / "outline.json") == outline
+    assert read_json(folder / "inputs/response-schema.json") == LectureNotes.model_json_schema()
+    assert (folder / "inputs/ch001/prompt.txt").read_text() == notes.INSTRUCTIONS
+    assert not (folder / "runs").exists()
     network.assert_not_called()
 
 
@@ -63,12 +64,14 @@ def test_reasoning_effort_changes_invalidate_chapter_caches(tmp_path, monkeypatc
              "evidence_ids": ["speech"]}]}], "glossary": [], "issues": []}
     client = Mock(model="fake")
     client.complete.side_effect = [reply, reply]
+    monkeypatch.setattr(openai_client, "DEFAULT_REASONING_EFFORT", "low")
     notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert client.complete.call_count == 1
     monkeypatch.setattr(openai_client, "DEFAULT_REASONING_EFFORT", "medium")
     notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert client.complete.call_count == 2
+
 
 def test_handoff_exports_three_distinct_input_types(tmp_path):
     data = evidence()
@@ -82,7 +85,8 @@ def test_handoff_exports_three_distinct_input_types(tmp_path):
     assert {path.relative_to(inputs).as_posix() for path in inputs.rglob("*") if path.is_file()} == {
         "response-schema.json", "ch001/context.json", "ch001/prompt.txt",
         "ch002/context.json", "ch002/prompt.txt"}
-    assert {path.name for path in folder.iterdir()} == {"inputs", "README.txt"}
+    assert {path.name for path in folder.iterdir()} == {"inputs", "README.txt", "outline.json"}
+    assert read_json(folder / "outline.json") == outline
     chapter = inputs / "ch001"
     context = read_json(chapter / "context.json")
     assert set(context) == {"lecture_title", "glossary", "topics", "writing_budget", "chapter", "segments"}
@@ -98,7 +102,6 @@ def test_handoff_exports_three_distinct_input_types(tmp_path):
         assert unique_data not in prompt and unique_data not in schema_text
     assert read_json(inputs / "ch002/context.json")["segments"] == []
     assert not list(folder.rglob("transcript.txt"))
-    assert not (folder / "outline.json").exists()
     assert not list(folder.rglob("*.png")) and not list(folder.rglob("*.pdf"))
     assert "illustrations" not in read_json(inputs / "response-schema.json")["properties"]
     operator_instructions = (folder / "README.txt").read_text()

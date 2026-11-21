@@ -12,12 +12,14 @@ import pytest
 
 from shad_helper import cli
 from shad_helper.auth import PlanAccessError
-from shad_helper.openai_client import DEFAULT_MODEL, PlanClient, ResponseError
+from shad_helper.openai_client import PlanClient, ResponseError
 from shad_helper.openai_usage import command_usage, response_cost
+
+PRICED_MODEL = "gpt-6-astra"
 
 
 def response(*, inputs=1000, cached=200, outputs=100, **overrides):
-    return {"model": DEFAULT_MODEL, "service_tier": "default", "status": "completed",
+    return {"model": PRICED_MODEL, "service_tier": "default", "status": "completed",
             "usage": {"input_tokens": inputs, "input_tokens_details": {
                 "cached_tokens": cached, "cache_write_tokens": 0},
                 "output_tokens": outputs, "output_tokens_details": {"reasoning_tokens": 80}},
@@ -36,9 +38,9 @@ def client(tmp_path, results, *, api_key="test-key"):
         requests.append(request)
         if request.method == "GET":
             if request.headers["Authorization"] == "Bearer test-key":
-                return httpx.Response(200, json={"data": [{"id": DEFAULT_MODEL}]})
+                return httpx.Response(200, json={"data": [{"id": PRICED_MODEL}]})
             return httpx.Response(200, json={"models": [
-                {"slug": DEFAULT_MODEL, "visibility": "list"}]})
+                {"slug": PRICED_MODEL, "visibility": "list"}]})
         result = next(responses)
         if isinstance(result, Exception):
             raise result
@@ -46,31 +48,31 @@ def client(tmp_path, results, *, api_key="test-key"):
             return result
         return httpx.Response(200, text=result)
 
-    return PlanClient(tmp_path, proxy="http://offline-proxy:8080", api_key=api_key,
+    return PlanClient(tmp_path, model=PRICED_MODEL, proxy="http://offline-proxy:8080", api_key=api_key,
                       token_provider=lambda: "plan-token", transport=httpx.MockTransport(handle)), requests
 
 
 def test_price_uses_cached_input_and_counts_reasoning_once():
-    assert response_cost(response(), DEFAULT_MODEL) == Decimal("0.0132")
+    assert response_cost(response(), PRICED_MODEL) == Decimal("0.0132")
 
 
 def test_price_separates_both_cache_write_lifetimes():
     result = response(inputs=12000, cached=4000)
     result["usage"]["input_tokens_details"].update(cache_write_tokens=7000,
         cache_write_tokens_details={"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000})
-    assert response_cost(result, DEFAULT_MODEL) == Decimal("0.1565")
+    assert response_cost(result, PRICED_MODEL) == Decimal("0.1565")
 
 
 @pytest.mark.parametrize("inputs,expected", [(272000, "2.725"), (272001, "5.44752")])
 def test_long_context_boundary(inputs, expected):
-    assert response_cost(response(inputs=inputs, cached=0), DEFAULT_MODEL) == Decimal(expected)
+    assert response_cost(response(inputs=inputs, cached=0), PRICED_MODEL) == Decimal(expected)
 
 
 @pytest.mark.parametrize("tier,multiplier", [
     ("default", "1"), ("flex", "0.5"), ("priority", "2"), ("fast", "2"),
 ])
 def test_actual_processing_tier_changes_the_estimate(tier, multiplier):
-    assert response_cost(response(service_tier=tier), DEFAULT_MODEL) == (
+    assert response_cost(response(service_tier=tier), PRICED_MODEL) == (
         Decimal("0.0132") * Decimal(multiplier))
 
 
@@ -79,12 +81,12 @@ def test_actual_processing_tier_changes_the_estimate(tier, multiplier):
     {"service_tier": "unknown-tier"},
 ])
 def test_missing_usage_or_unknown_pricing_is_not_zero(change):
-    assert response_cost(response(**change), DEFAULT_MODEL) is None
+    assert response_cost(response(**change), PRICED_MODEL) is None
 
 
 def test_image_tool_cost_is_unpriced_even_when_text_model_has_rates():
-    result = response(model="gpt-6-astra", output=[{"type": "image_generation_call"}])
-    assert response_cost(result, "gpt-6-astra") is None
+    result = response(output=[{"type": "image_generation_call"}])
+    assert response_cost(result, PRICED_MODEL) is None
 
 
 @pytest.mark.parametrize("field,value", [
@@ -94,7 +96,7 @@ def test_image_tool_cost_is_unpriced_even_when_text_model_has_rates():
 def test_malformed_usage_is_unpriced(field, value):
     result = response()
     result["usage"][field] = value
-    assert response_cost(result, DEFAULT_MODEL) is None
+    assert response_cost(result, PRICED_MODEL) is None
 
 
 @pytest.mark.parametrize("details", [
@@ -105,7 +107,7 @@ def test_malformed_usage_is_unpriced(field, value):
 def test_inconsistent_cache_counts_are_unpriced(details):
     result = response()
     result["usage"]["input_tokens_details"] = details
-    assert response_cost(result, DEFAULT_MODEL) is None
+    assert response_cost(result, PRICED_MODEL) is None
 
 
 def test_completed_requests_from_multiple_clients_share_command_total(tmp_path, capsys):
