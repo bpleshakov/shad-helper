@@ -153,7 +153,7 @@ def test_core_and_amsmath_commands_compile_with_real_lualatex(
     evidence = {"schema_version": 3, "title": notes["title"], "media": {"duration": 20},
                 "segments": [{"id": "s1", "start": 0, "end": 20, "text": "Обозначения"}]}
     chapter_latex_checker(notes, evidence, tmp_path / "check")
-    pdf = tmp_path / "check/notes/main.pdf"
+    pdf = tmp_path / "check/notes/chronological/main.pdf"
     assert pdf.read_bytes().startswith(b"%PDF") and pdf.stat().st_size > 1000
     assert notes == original
     log = (pdf.parent / "compiler-output.log").read_text()

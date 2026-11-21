@@ -62,7 +62,8 @@ def test_automatic_input_and_local_review_exclude_extraction_diagnostics(tmp_pat
     original = (tmp_path / "evidence.json").read_bytes()
     diagnostic_bytes = (tmp_path / "extraction-diagnostics.json").read_bytes()
     client = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert len(client.prompts) == 1
     assert_model_context(json.loads(client.prompts[0]), data)
     assert (tmp_path / "evidence.json").read_bytes() == original
@@ -79,7 +80,8 @@ def test_automatic_input_and_local_review_exclude_extraction_diagnostics(tmp_pat
 def test_extraction_warnings_do_not_block_generation_or_review_readiness(tmp_path, capsys):
     prepare_job(tmp_path)
     client = FakeClient(issues=False)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert read_json(tmp_path / "notes.json")["issues"] == []
     assert read_json(tmp_path / "review.json") == {"issues": [], "ready": True}
     assert cli.main(["review", str(tmp_path)]) == 0
@@ -102,7 +104,8 @@ def test_manual_and_failed_fallback_handoffs_omit_diagnostics(tmp_path, monkeypa
                     "ready": False}
     write_json(tmp_path / "review.json", prior_review)
     client = FakeClient(fail=True)
-    folder = notes.generate_notes(tmp_path, tmp_path / "auth", manual=not fallback, client=client)
+    folder = notes.generate_notes(tmp_path, tmp_path / "auth",
+                                  order="chronological", manual=not fallback, client=client)
     assert folder == tmp_path / "handoff"
     assert_model_context(read_json(folder / "inputs/ch001/context.json"), data)
     assert "UPSTREAM_DIAGNOSTIC" not in (folder / "inputs/ch001/prompt.txt").read_text()
@@ -121,7 +124,8 @@ def test_diagnostics_do_not_invalidate_cache_resolutions_review_or_render(
         tmp_path, monkeypatch, archive_state):
     data = prepare_job(tmp_path)
     client = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     notes.resolve_issue(tmp_path, "model_issue", "The statement was checked")
     evidence_bytes = (tmp_path / "evidence.json").read_bytes()
     assert read_json(tmp_path / "review-resolutions.json")["model_issue"][
@@ -141,17 +145,19 @@ def test_diagnostics_do_not_invalidate_cache_resolutions_review_or_render(
     else:
         archive.write_text("not valid JSON", encoding="utf-8")
 
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert len(client.prompts) == 1
     assert checkpoint.read_bytes() == checkpoint_bytes
     reply = tmp_path / "reply.json"
     write_json(reply, client.replies[0])
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", imported=reply).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", imported=reply).exists()
     assert (tmp_path / "review-resolutions.json").read_bytes() == resolutions
     assert (tmp_path / "evidence.json").read_bytes() == evidence_bytes
     assert read_json(tmp_path / "notes.json")["issues"][0]["status"] == "resolved"
     assert read_json(tmp_path / "review.json")["ready"]
-    manifest = read_json(tmp_path / "notes/project.json")
+    manifest = read_json(tmp_path / "notes/chronological/project.json")
     assert manifest["evidence_fingerprint"] == fingerprint(data)
     assert not manifest["draft"]
 
@@ -163,5 +169,5 @@ def test_diagnostics_do_not_invalidate_cache_resolutions_review_or_render(
     monkeypatch.setattr(rendering.subprocess, "run", compile_pdf)
     monkeypatch.setattr(rendering, "_qa", lambda pdf: 1)
     monkeypatch.setattr("shad_helper.pdf_sources.write_source_map", lambda *args: None)
-    assert rendering.render(tmp_path) == tmp_path / "notes" / f"{tmp_path.name}.pdf"
-    assert read_json(tmp_path / "notes/render-report.json")["status"] == "rendered"
+    assert rendering.render(tmp_path) == tmp_path / "notes/chronological" / f"{tmp_path.name}.pdf"
+    assert read_json(tmp_path / "notes/chronological/render-report.json")["status"] == "rendered"

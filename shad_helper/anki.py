@@ -145,7 +145,7 @@ def _publish(staging: Path, folder: Path, package_name: str) -> None:
 
 @timed_step("anki_note_preparation")
 def _prepare_notes(response, document, media_dir, identity, pdf_hash, *, start_position=1,
-                   job=None, figure_assets=None):
+                   project=None, figure_assets=None):
     models = get_models()
     notes, provenance, media = [], [], {}
     position = start_position
@@ -162,7 +162,7 @@ def _prepare_notes(response, document, media_dir, identity, pdf_hash, *, start_p
                 asset = figure_assets[figure.block_id]
                 if figure.block_id not in exported_figures:
                     exported_figures[figure.block_id] = export_figure(
-                        job, asset, media_dir.parent / "figures")
+                        project, asset, media_dir.parent / "figures")
                 png = exported_figures[figure.block_id].read_bytes()
                 source_record = {"source_asset": asset}
             else:
@@ -227,7 +227,8 @@ def generate_anki(job: Path, state_dir: Path, *, pdf: Path | None = None,
     position_source = collection_position(anki_collection)
     pdf_hash = hashlib.sha256(data).hexdigest()
     lecture_sources = load_lecture_sources(job, source, pdf_hash)
-    figure_assets = load_figure_assets(job, lecture_sources)
+    project = source.resolve().parent
+    figure_assets = load_figure_assets(project, lecture_sources)
     folder = job / "anki"
     folder.mkdir(parents=True, exist_ok=True)
     package_name = f"{export_stem(job)}.apkg"
@@ -269,7 +270,7 @@ def generate_anki(job: Path, state_dir: Path, *, pdf: Path | None = None,
             media_dir.mkdir()
             notes, media, provenance = _prepare_notes(
                 response, document, media_dir, identity, pdf_hash,
-                job=job, figure_assets=figure_assets)
+                project=project, figure_assets=figure_assets)
             with timed_step("anki_latex_rendering"):
                 media.extend(render_latex_media(notes, media_dir))
             # Generation and TeX compilation can take minutes. Read the allocation

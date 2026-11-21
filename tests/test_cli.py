@@ -47,7 +47,7 @@ def test_run_forwards_multiple_files_and_stage_options(monkeypatch, tmp_path, po
     assert main(arguments) == 0
     run.assert_called_once_with(files, out, state, language="en", start=30, duration=60,
                                 vision_model="4b", vision_mode="video", rebuild=True, proxy=proxy,
-                                anki_collection=collection)
+                                anki_collection=collection, order="both")
 
 
 @pytest.mark.parametrize("completed", [True, False])
@@ -58,7 +58,7 @@ def test_run_defaults_and_batch_exit_status(monkeypatch, tmp_path, completed):
     run.assert_called_once_with([cli.Path("lecture.mp4")], cli.Path("jobs"),
                                 cli.Path(".shad-helper/auth"), language="ru", start=0,
                                 duration=None, vision_model="35b", vision_mode="frames", rebuild=False,
-                                proxy=None, anki_collection=None)
+                                proxy=None, anki_collection=None, order="both")
 
 
 @pytest.mark.parametrize("arguments", [
@@ -408,11 +408,13 @@ def test_doctor_forwards_state_directory_and_proxy(monkeypatch, tmp_path, proxy,
     (None, None), ("http://configured-proxy:8080", "global"),
     ("http://user:secret@configured-proxy:8080", "local")])
 def test_notes_forwards_proxy_flag_or_none(monkeypatch, tmp_path, capsys, proxy, position):
-    generate_notes = Mock(return_value=tmp_path / "notes.json")
+    job = tmp_path / "lecture"
+    generate_notes = Mock(return_value=job / "notes/chronological/main.tex")
+    render = Mock(return_value=job / "notes/chronological/lecture.pdf")
     monkeypatch.setitem(sys.modules, "shad_helper.notes",
                         SimpleNamespace(generate_notes=generate_notes))
     state_dir = tmp_path / "auth"
-    job = tmp_path / "lecture"
+    monkeypatch.setitem(sys.modules, "shad_helper.rendering", SimpleNamespace(render=render))
     arguments = ["--state-dir", str(state_dir)]
     if position == "global":
         arguments.extend(["--openai-proxy", proxy])
@@ -423,7 +425,8 @@ def test_notes_forwards_proxy_flag_or_none(monkeypatch, tmp_path, capsys, proxy,
     assert main(arguments) == 0
 
     generate_notes.assert_called_once_with(job, state_dir, imported=None,
-                                          manual=False, rebuild=False, proxy=proxy)
+                                          manual=False, rebuild=False, proxy=proxy, order="both")
+    render.assert_called_once_with(job, rebuild=False, order="both")
     assert capsys.readouterr().err == zero_spending("notes")
 
 
@@ -436,11 +439,11 @@ def notes_batch(monkeypatch, tmp_path):
 
     def generate(job, state, *, manual, **kwargs):
         events.append(("notes", job))
-        return job / "handoff" if manual else job / "notes" / "main.tex"
+        return job / "handoff" if manual else job / "notes/chronological" / "main.tex"
 
     def render(job, **kwargs):
         events.append(("render", job))
-        return job / "notes" / "main.pdf"
+        return job / "notes/chronological" / "main.pdf"
 
     generate_mock, render_mock = Mock(side_effect=generate), Mock(side_effect=render)
     monkeypatch.setitem(sys.modules, "shad_helper.notes",
@@ -466,16 +469,15 @@ def test_notes_batch_runs_in_order_with_options(notes_batch, tmp_path, rebuild, 
 
     assert main(arguments) == 0
     assert generate.call_args_list == [
-        call(job, state, imported=None, manual=False, rebuild=rebuild, proxy=proxy) for job in jobs
+        call(job, state, imported=None, manual=False, rebuild=rebuild, proxy=proxy, order="both")
+        for job in jobs
     ]
-    stages = ("notes", "render") if rebuild else ("notes",)
-    assert events == [(stage, job) for job in jobs for stage in stages]
-    assert render.call_args_list == ([call(job, rebuild=True) for job in jobs] if rebuild else [])
+    assert events == [(stage, job) for job in jobs for stage in ("notes", "render")]
+    assert render.call_args_list == [call(job, rebuild=rebuild, order="both") for job in jobs]
     output = capsys.readouterr()
     assert "3 completed, 0 failed" in output.out
     assert output.err == zero_spending("notes")
-    if rebuild:
-        assert all(str(job / "notes" / "main.pdf") in output.out for job in jobs)
+    assert all(str(job / "notes/chronological" / "main.pdf") in output.out for job in jobs)
 
 
 @pytest.mark.parametrize("imported", [False, True])
@@ -489,10 +491,10 @@ def test_notes_single_rebuild_renders_completed_notes(notes_batch, tmp_path, imp
 
     assert main(arguments) == 0
     generate.assert_called_once_with(job, cli.Path(".shad-helper/auth"), imported=source,
-                                     manual=False, rebuild=True, proxy=None)
-    render.assert_called_once_with(job, rebuild=True)
+                                     manual=False, rebuild=True, proxy=None, order="both")
+    render.assert_called_once_with(job, rebuild=True, order="both")
     assert events == [("notes", job), ("render", job)]
-    assert str(job / "notes" / "main.pdf") in capsys.readouterr().out
+    assert str(job / "notes/chronological" / "main.pdf") in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("fail_render", [False, True])
@@ -542,7 +544,7 @@ def test_notes_manual_exports_each_handoff_without_rendering(notes_batch, count,
     assert main(arguments) == 0
     assert generate.call_args_list == [
         call(job, cli.Path(".shad-helper/auth"), imported=None, manual=True,
-             rebuild=rebuild, proxy=None) for job in jobs
+             rebuild=rebuild, proxy=None, order="both") for job in jobs
     ]
     assert events == [("notes", job) for job in jobs]
     render.assert_not_called()
@@ -553,7 +555,7 @@ def test_notes_manual_exports_each_handoff_without_rendering(notes_batch, count,
 
 @pytest.mark.parametrize(("failure", "rebuild"), [
     ("generation", False), ("generation", True), ("handoff", False), ("handoff", True),
-    ("render", True),
+    ("render", False), ("render", True),
 ])
 def test_notes_batch_continues_after_incomplete_project(notes_batch, failure, rebuild, capsys):
     jobs, generate, render, events = notes_batch
@@ -579,15 +581,10 @@ def test_notes_batch_continues_after_incomplete_project(notes_batch, failure, re
     if rebuild:
         arguments.append("--rebuild")
     assert main(arguments) == 1
-    expected = [("notes", jobs[0])]
-    if rebuild:
-        expected.append(("render", jobs[0]))
-    expected.append(("notes", jobs[1]))
+    expected = [("notes", jobs[0]), ("render", jobs[0]), ("notes", jobs[1])]
     if failure == "render":
         expected.append(("render", jobs[1]))
-    expected.append(("notes", jobs[2]))
-    if rebuild:
-        expected.append(("render", jobs[2]))
+    expected.extend([("notes", jobs[2]), ("render", jobs[2])])
     assert events == expected
     output = capsys.readouterr()
     assert "2 completed, 1 failed" in output.out

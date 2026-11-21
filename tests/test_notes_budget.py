@@ -66,9 +66,9 @@ def no_tex(monkeypatch):
     monkeypatch.setattr(notes.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(notes, "MAX_CHAPTER_TEXT_BYTES", 120_000)
 
-    def write_project(job, payload):
-        destination = job / "notes" / "main.tex"
-        destination.parent.mkdir(exist_ok=True)
+    def write_project(job, payload, *, order):
+        destination = order.project(job) / "main.tex"
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text("test project", encoding="utf-8")
         return destination
 
@@ -104,7 +104,7 @@ def test_automatic_requests_fit_budget_and_use_only_chapters(tmp_path):
     prepare_job(tmp_path, data)
     canonical = (tmp_path / "evidence.json").read_bytes()
     client = FakeClient()
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert result.exists() and len(client.calls) > 1
     saved = read_json(tmp_path / "outline.json")
     assert_coverage(saved, data)
@@ -124,7 +124,7 @@ def test_automatic_requests_fit_budget_and_use_only_chapters(tmp_path):
 def test_manual_split_ids_are_persisted_and_import_does_not_split_again(tmp_path, monkeypatch):
     data = evidence(dense=True)
     prepare_job(tmp_path, data)
-    folder = notes.generate_notes(tmp_path, tmp_path / "auth", manual=True)
+    folder = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", manual=True)
     outline = read_json(tmp_path / "outline.json")
     assert read_json(folder / "outline.json") == outline
     assert len(outline["chapters"]) > 1
@@ -136,7 +136,7 @@ def test_manual_split_ids_are_persisted_and_import_does_not_split_again(tmp_path
         assert read_json(folder / "inputs" / chapter["id"] / "context.json") == model_context
         write_json(replies / f"{chapter['id']}.json", chapter_reply(model_context))
     monkeypatch.setattr(notes, "MAX_CHAPTER_TEXT_BYTES", 1)
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", imported=replies)
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", imported=replies)
     assert result.exists()
     assert [chapter["id"] for chapter in read_json(tmp_path / "notes.json")["chapters"]] == [
         chapter["id"] for chapter in outline["chapters"]]
@@ -153,7 +153,7 @@ def test_typed_context_error_splits_only_failed_chapter_and_retries(tmp_path, er
             raise error_type("Context limit", code="context_length_exceeded")
 
     client = FakeClient(fail_large)
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert result.exists()
     assert len(client.calls) == 3
     outline = read_json(tmp_path / "outline.json")
@@ -172,7 +172,7 @@ def test_other_error_retries_then_falls_back_without_matching_message_text(tmp_p
         raise error_type("context_length_exceeded appears in unrelated text", code="server_error")
 
     client = FakeClient(fail)
-    folder = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    folder = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert folder == tmp_path / "handoff" and len(client.calls) == 4
     assert read_json(tmp_path / "outline.json") == notes.default_outline(data)
     assert read_json(folder / "status.json")["status"] == "manual_required"
@@ -185,7 +185,7 @@ def test_irreducible_text_budget_preserves_all_evidence_in_manual_handoff(tmp_pa
     data["segments"] = [{**data["segments"][0], "start": 0, "end": 120, "text": "x" * 150000}]
     prepare_job(tmp_path, data)
     client = FakeClient()
-    folder = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    folder = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert folder == tmp_path / "handoff"
     assert client.calls == []
     outline = read_json(tmp_path / "outline.json")
@@ -206,7 +206,7 @@ def test_irreducible_context_error_stops_at_minimum_chapter(tmp_path):
         raise ResponseError("Context limit", code="context_length_exceeded")
 
     client = FakeClient(fail)
-    folder = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    folder = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert folder == tmp_path / "handoff" and len(client.calls) == 1
     assert read_json(tmp_path / "outline.json") == notes.default_outline(data)
     assert read_json(folder / "inputs/ch001/context.json")["segments"][0]["id"] == "s000"
@@ -223,7 +223,8 @@ def test_runtime_split_keeps_earlier_success_and_caches_both_children(tmp_path, 
             raise error_type("Context limit", code="context_length_exceeded")
 
     client = FakeClient(fail_second)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     ids = [call["payload"]["chapter"]["id"] for call in client.calls]
     assert len(ids) == 4 and ids[:2] == ["ch001", "ch002"]
     assert ids.count("ch001") == 1
@@ -231,7 +232,8 @@ def test_runtime_split_keeps_earlier_success_and_caches_both_children(tmp_path, 
     assert [chapter["id"] for chapter in outline["chapters"]] == ["ch001", *ids[2:]]
     assert_coverage(outline, data)
     cached = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=cached).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=cached).exists()
     assert cached.calls == []
 
 
@@ -247,11 +249,13 @@ def test_resume_reuses_successful_chapters_with_generated_titles_and_glossary(tm
             raise ResponseError("Temporary failure", code="server_error")
 
     first_client = FakeClient(fail_second)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=first_client) == tmp_path / "handoff"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=first_client) == tmp_path / "handoff"
     assert len(first_client.calls) == 5
     assert read_json(tmp_path / "outline.json") == outline
     resumed = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=resumed).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=resumed).exists()
     assert len(resumed.calls) == 1
     assert resumed.calls[0]["payload"]["chapter"]["id"] == "ch002"
     assert {entry["term"] for entry in resumed.calls[0]["payload"]["glossary"]} == {"A", "ch001"}
@@ -260,7 +264,8 @@ def test_resume_reuses_successful_chapters_with_generated_titles_and_glossary(tm
     assert generated["chapters"][0]["title"].startswith("Определения и доказательства")
     assert {entry["term"] for entry in generated["glossary"]} == {"A", "ch001", "ch002"}
     cached = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=cached).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=cached).exists()
     assert cached.calls == []
 
 
@@ -281,7 +286,8 @@ def test_deep_split_long_chapter_id_keeps_block_and_issue_ids_unique(tmp_path, m
             reply["chapters"][0]["blocks"][0]["kind"] = "uncertain"
             return reply
 
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", client=UncertainClient())
+    result = notes.generate_notes(tmp_path, tmp_path / "auth",
+                                  order="chronological", client=UncertainClient())
     assert result.exists() and result != tmp_path / "handoff"
     generated = read_json(tmp_path / "notes.json")
     assert len(generated["chapters"]) >= 4
@@ -308,14 +314,18 @@ def test_response_schema_change_invalidates_chapter_cache(tmp_path, monkeypatch)
     data = evidence()
     prepare_job(tmp_path, data)
     client = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert len(client.calls) == 1
     changed_schema = LectureNotes.model_json_schema()
     changed_schema["description"] = "Revised lecture response contract"
     monkeypatch.setattr(LectureNotes, "model_json_schema", lambda: copy.deepcopy(changed_schema))
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert len(client.calls) == 2
     assert client.calls[-1]["schema"]["description"] == "Revised lecture response contract"
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert len(client.calls) == 2

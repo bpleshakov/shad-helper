@@ -7,10 +7,11 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from copy import deepcopy
 from pathlib import Path
 
-from .jobs import check_job, export_stem, fingerprint, read_json, sha256_file, write_json
+from .jobs import NoteOrder, check_job, fingerprint, note_orders, read_json, sha256_file, write_json
 from .run_diagnostics import record_run, timed_step
 from .schemas import FIGURE_KINDS, NoteBlock
 
@@ -153,7 +154,7 @@ def _identifier(value: str) -> str:
     return value
 
 
-def _confined(root: Path, relative: str) -> Path:
+def _confined(root: Path, relative: str | Path) -> Path:
     path = root / relative
     if Path(relative).is_absolute() or ".." in Path(relative).parts:
         raise RenderError(f"Unconfined asset reference: {relative}")
@@ -165,6 +166,11 @@ def _confined(root: Path, relative: str) -> Path:
     if not path.resolve().is_relative_to(root.resolve()):
         raise RenderError(f"Asset escapes the notes project: {relative}")
     return path
+
+
+def _project_root(job: Path, order: str, *, existing: bool = False) -> Path:
+    project = NoteOrder(order).project(job, existing=existing)
+    return _confined(job, project.relative_to(job))
 
 
 def _uncomment(source: str) -> str:
@@ -335,16 +341,16 @@ _PREAMBLE = r"""\documentclass[a4paper,11pt]{article}
 
 
 @timed_step("latex_project")
-def write_project(job: Path, notes: dict, *, asset_job: Path | None = None) -> Path:
+def write_project(job: Path, notes: dict, *, asset_job: Path | None = None,
+                  order: str = NoteOrder.CHRONOLOGICAL) -> Path:
     """Create editable sources from evidence-grounded notes.
 
     Call this only when replacing the note project is intentional. ``render``
     preserves these sources, including subsequent manual corrections.
     """
     check_job(job)
-    root = job.resolve() / "notes"
-    if root.is_symlink() or not root.resolve().is_relative_to(job.resolve()):
-        raise RenderError("The notes directory escapes the job")
+    job = job.resolve()
+    root = _project_root(job, order)
     tex_files = ["main.tex"]
     code_files = []
     image_files = []
@@ -378,9 +384,11 @@ def write_project(job: Path, notes: dict, *, asset_job: Path | None = None) -> P
         if (len(set(references)) != len(references) or set(references) - figure_ids
                 or (references and block["kind"] not in _PROSE_KINDS)):
             raise RenderError("Figure references must be unique figure block IDs on prose blocks")
+    # An all-figure logical draft has only the figures' own topics to use.
+    use_neighbors = order != NoteOrder.LOGICAL or len(figure_ids) < len(ordered_blocks)
     for index, (chapter, block) in enumerate(ordered_blocks):
         heading_block, heading_chapter = block, chapter
-        if block["kind"] in FIGURE_KINDS:
+        if block["kind"] in FIGURE_KINDS and use_neighbors:
             following = next(
                 ((candidate_chapter, candidate) for candidate_chapter, candidate
                  in ordered_blocks[index + 1:] if candidate["kind"] not in FIGURE_KINDS),
@@ -399,6 +407,20 @@ def write_project(job: Path, notes: dict, *, asset_job: Path | None = None) -> P
         if not sections or sections[-1][0].casefold() != title.casefold():
             sections.append((title, []))
         sections[-1][1].append((chapter, block))
+    if order == NoteOrder.LOGICAL:
+        titles = {}
+        for title, _ in sections:
+            titles.setdefault(title.casefold(), title)
+        topics = {}
+        for title, blocks in sections:
+            for chapter, block in blocks:
+                topic = title
+                if block["kind"] in FIGURE_KINDS:
+                    # A figure can appear far from its topic's substantive blocks.
+                    figure_topic = " ".join((block.get("topic") or "").split()).casefold()
+                    topic = titles.get(figure_topic, title)
+                topics.setdefault(topic.casefold(), (topic, []))[1].append((chapter, block))
+        sections = topics.values()
     for number, (title, blocks) in enumerate(sections, 1):
         lines = ["\\section{" + escape_text(title) + "}"]
         grouped_figure = None
@@ -546,16 +568,15 @@ def write_project(job: Path, notes: dict, *, asset_job: Path | None = None) -> P
     return root / "main.tex"
 
 
-def refresh_review(job: Path, notes: dict) -> Path:
+def refresh_review(job: Path, notes: dict, *, order=NoteOrder.CHRONOLOGICAL) -> Path:
     """Refresh explicit review metadata while retaining edited note content.
 
     The caller verifies the project matches the current evidence before refresh.
     It updates only project.json and the marked footer in main.tex.
     """
     check_job(job)
-    root = job.resolve() / "notes"
-    if root.is_symlink() or not root.resolve().is_relative_to(job.resolve()):
-        raise RenderError("The notes directory escapes the job")
+    job = job.resolve()
+    root = _project_root(job, order, existing=True)
     manifest = read_json(_confined(root, "project.json"))
     if manifest.get("version") != 2:
         raise RenderError("Unsupported note project; use a new output directory.")
@@ -661,7 +682,7 @@ def _run_latex(root: Path, *, rebuild: bool = False) -> subprocess.CompletedProc
 
 @timed_step("chapter_latex_validation")
 def validate_chapter_latex(notes: dict, evidence: dict, folder: Path, *,
-                           asset_job: Path | None = None) -> None:
+                           asset_job: Path | None = None, order=NoteOrder.CHRONOLOGICAL) -> None:
     """Compile a chapter locally; retain sources and logs without PDF previews."""
     # Notes validation checks cross-chapter references against accepted prior blocks.
     # Their final numbering exists only in the merged project, so omit those refs
@@ -680,7 +701,7 @@ def validate_chapter_latex(notes: dict, evidence: dict, folder: Path, *,
                                              for block in chapter["blocks"])])
     write_json(folder / "evidence.json", context)
     try:
-        root = write_project(folder, notes, asset_job=asset_job).parent
+        root = write_project(folder, notes, asset_job=asset_job, order=order).parent
         _validate_project(root, read_json(root / "project.json"))
         completed = _run_latex(root)
         if completed.returncode or not (root / "main.pdf").is_file():
@@ -793,26 +814,56 @@ def _qa(pdf: Path) -> int:
 
 
 @record_run("render")
-def render(job: Path, *, rebuild: bool = False) -> Path:
+def render(job: Path, *, rebuild: bool = False, order: str | None = None) -> Path:
     """Compile existing sources without replacing manual TeX corrections."""
     check_job(job)
-    root = job.resolve() / "notes"
-    if root.is_symlink() or not root.resolve().is_relative_to(job.resolve()):
-        raise RenderError("The notes directory escapes the job")
+    job = job.resolve()
+    if order is None:
+        orders = [edition for edition in NoteOrder
+                  if (edition.project(job, existing=True) / "project.json").is_file()]
+        orders = orders or [NoteOrder.CHRONOLOGICAL]
+    else:
+        orders = note_orders(order)
+    outputs = []
+    for edition in orders:
+        pdf = _render_edition(job, edition, rebuild)
+        outputs.append(pdf)
+        if len(orders) > 1:
+            print(f"{edition}: {pdf.parent / 'main.tex'} → {pdf}", flush=True)
+    return outputs[0]
+
+
+def _render_edition(job: Path, order: NoteOrder, rebuild: bool) -> Path:
+    root = _project_root(job, order, existing=True)
     manifest = json.loads(_confined(root, "project.json").read_text(encoding="utf-8"))
     if manifest.get("version") != 2:
         raise RenderError("Unsupported note project; use a new output directory.")
     report = {"draft": bool(manifest.get("review")), "review": manifest.get("review", []),
               "missing_fonts": [], "missing_glyphs": [], "overfull": [], "status": "failed"}
     report_path = _confined(root, "render-report.json")
-    log_path = _confined(root, "compiler-output.log")
     try:
         if manifest.get("evidence_fingerprint") != _evidence_fingerprint(job):
             raise RenderError("Evidence changed after these notes were generated; regenerate notes or import corrected notes before rendering")
         _validate_project(root, manifest)
+        target = _project_root(job, order)
+        if root != target:
+            # The old chronological project also contains the new edition folders.
+            # Bring over the manifest and its editable inputs, including manual edits.
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                staged = Path(staging) / order.value
+                for name in ["project.json", *manifest["tex_files"], *manifest["code_files"],
+                             *manifest.get("image_files", [])]:
+                    destination = _confined(staged, name)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(_confined(root, name), destination)
+                staged.rename(target)
+            root = target
+            report_path = _confined(root, "render-report.json")
+        log_path = _confined(root, "compiler-output.log")
         _confined(root, "source-map.json").unlink(missing_ok=True)
         pdf = _confined(root, "main.pdf")
-        final_pdf = _confined(root, f"{export_stem(job)}.pdf")
+        final_pdf = _confined(root, order.pdf(job).name)
         for extension in ("log", "aux", "out", "toc", "fls", "fdb_latexmk", "synctex.gz"):
             _confined(root, f"main.{extension}")
         # latexmk checks for main.pdf even when all source files are unchanged.

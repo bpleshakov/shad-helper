@@ -9,6 +9,7 @@ import shutil
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable
 
@@ -172,8 +173,42 @@ def export_stem(job: Path) -> str:
     return stem or job.resolve().name
 
 
+class NoteOrder(StrEnum):
+    CHRONOLOGICAL = "chronological"
+    LOGICAL = "logical"
+
+    def workspace(self, job: Path) -> Path:
+        if self == NoteOrder.CHRONOLOGICAL:
+            return job
+        root = job / "logical"
+        if root.is_symlink():
+            raise ValueError("The logical notes directory cannot be a symbolic link")
+        return root
+
+    def project(self, job: Path, *, existing: bool = False) -> Path:
+        """Locate the editable edition, optionally recognizing an older saved project."""
+        root = job / "notes" / self.value
+        if existing and not root.exists() and not root.is_symlink():
+            legacy = self.workspace(job) / "notes"
+            if (legacy / "project.json").is_file():
+                return legacy
+        return root
+
+    def pdf(self, job: Path) -> Path:
+        suffix = "-logical" if self == NoteOrder.LOGICAL else ""
+        return self.project(job) / f"{export_stem(job)}{suffix}.pdf"
+
+
+def note_orders(selection: str) -> tuple[NoteOrder, ...]:
+    return tuple(NoteOrder) if selection == "both" else (NoteOrder(selection),)
+
+
 def rendered_pdf(job: Path) -> Path:
-    pdf = job / "notes" / f"{export_stem(job)}.pdf"
+    pdf = NoteOrder.CHRONOLOGICAL.pdf(job)
+    if not pdf.parent.exists():
+        old = job / "notes" / pdf.name
+        if old.is_file() or old.with_name("main.pdf").is_file():
+            pdf = old
     legacy = pdf.with_name("main.pdf")
     return legacy if not pdf.is_file() and legacy.is_file() else pdf
 

@@ -365,7 +365,7 @@ def test_unresolved_figure_stays_in_diagnostics_without_recovery_text_or_bad_pix
         assert "Связь на графике." in text
         assert not any(page.get_images() for page in document)
     assert (job / "illustrations/frame_1_ill01.png").read_bytes() == original
-    assert read_json(job / "notes/project.json")["image_files"] == []
+    assert read_json(job / "notes/chronological/project.json")["image_files"] == []
 
 
 @needs_tex
@@ -402,7 +402,7 @@ def test_chapter_validation_copies_assets_from_original_job(illustrated_job, cha
     job, evidence, notes = illustrated_job
     folder = job / "isolated-validation"
     chapter_latex_checker(notes, evidence, folder, asset_job=job)
-    assert (folder / "notes/figures/illustration-frame_1_ill01.png").is_file()
+    assert (folder / "notes/chronological/figures/illustration-frame_1_ill01.png").is_file()
 
 
 @needs_tex
@@ -451,13 +451,13 @@ def test_chapter_validation_omits_only_external_figure_refs_without_mutation(
     monkeypatch.setattr(rendering, "_run_latex", compiler)
     folder = job / "isolated-validation"
     chapter_latex_checker(notes, evidence, folder, asset_job=job)
-    source = (folder / "notes/chapters/section-001.tex").read_text()
+    source = (folder / "notes/chronological/chapters/section-001.tex").read_text()
     assert r"\ref{fig:ch001_b1}" in source
     assert "prior_figure" not in source
     assert notes == original
     with pytest.raises(rendering.RenderError, match="unique figure block IDs"):
         rendering.write_project(job, notes)
-    assert (folder / "notes/main.pdf").is_file()
+    assert (folder / "notes/chronological/main.pdf").is_file()
 
 
 @needs_tex

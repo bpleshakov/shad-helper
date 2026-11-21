@@ -57,9 +57,9 @@ class FakeClient:
 def isolate_generation(monkeypatch):
     monkeypatch.setattr(notes.time, "sleep", lambda seconds: None)
 
-    def write_project(job, payload):
-        destination = job / "notes/main.tex"
-        destination.parent.mkdir(exist_ok=True)
+    def write_project(job, payload, *, order):
+        destination = order.project(job) / "main.tex"
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text("test project", encoding="utf-8")
         return destination
 
@@ -74,7 +74,8 @@ def snapshot(folder):
 def test_automatic_handoff_matches_calls_including_glossary_and_topics(tmp_path):
     prepare_job(tmp_path, duration=1800)
     client = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
 
     run = tmp_path / "handoff"
     assert not (run / "runs").exists()
@@ -115,13 +116,13 @@ def test_cached_chapters_replay_normalized_topics_in_first_appearance_order(tmp_
             return reply
 
     first = TopicClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=first)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=first)
     expected = [[], ["Метод ближайших соседей"],
                 ["Метод ближайших соседей", "Линейная регрессия"]]
     assert [json.loads(call["text"])["topics"] for call in first.calls] == expected
 
     cached = TopicClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=cached)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=cached)
     assert cached.calls == []
     latest = tmp_path / "handoff"
     assert list(read_json(latest / "chapters.json").values()) == ["cached"] * 3
@@ -131,12 +132,12 @@ def test_cached_chapters_replay_normalized_topics_in_first_appearance_order(tmp_
 
 def test_cached_and_rebuilt_runs_replace_current_diagnostics_without_creating_archives(tmp_path):
     prepare_job(tmp_path)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=FakeClient())
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=FakeClient())
     handoff = tmp_path / "handoff"
     assert len(list(handoff.glob("requests/**/call.json"))) == 1
 
     cached = FakeClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=cached)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=cached)
     assert cached.calls == []
     assert (handoff / "inputs/ch001/context.json").exists()
     assert list(handoff.glob("requests/**/call.json")) == []
@@ -153,14 +154,15 @@ def test_cached_and_rebuilt_runs_replace_current_diagnostics_without_creating_ar
             return reply
 
     rebuilt = RebuiltClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=rebuilt, rebuild=True)
+    notes.generate_notes(tmp_path, tmp_path / "auth",
+                         order="chronological", client=rebuilt, rebuild=True)
     assert len(rebuilt.calls) == 1
     assert read_json(checkpoint)["result"]["chapters"][0]["blocks"][0]["content"] == "Новое определение"
     assert len(list(handoff.glob("requests/**/call.json"))) == 1
     assert read_json(handoff / "run.json")["rebuild"] is True
 
     resumed = FakeClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=resumed)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=resumed)
     assert resumed.calls == []
     assert read_json(handoff / "chapters.json") == {"ch001": "cached"}
     assert list(handoff.glob("requests/**/call.json")) == []
@@ -305,7 +307,8 @@ def test_each_failed_retry_survives_fallback_with_actual_glossary(tmp_path):
             raise ResponseError("Temporary failure", code="server_error")
 
     client = FakeClient(fail_second)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client) == tmp_path / "handoff"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client) == tmp_path / "handoff"
     run = tmp_path / "handoff"
     assert read_json(run / "run.json")["status"] == "handoff"
     attempts = sorted((run / "requests/ch002").iterdir())
@@ -328,7 +331,8 @@ def test_runtime_split_retains_rejected_parent_and_final_child_handoff(tmp_path)
             raise ResponseError("Context limit", code="context_length_exceeded")
 
     client = FakeClient(reject_parent)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     run = tmp_path / "handoff"
     identifiers = [json.loads(call["text"])["chapter"]["id"] for call in client.calls]
     assert len(identifiers) == 3 and identifiers[0] == "ch001"
@@ -367,7 +371,8 @@ def test_recorded_http_body_is_exact_network_payload_without_credentials(tmp_pat
 
     client = PlanClient(tmp_path / "auth", model="fake", proxy="http://private-user:private-pass@localhost:8080",
                         transport=httpx.MockTransport(handle), token_provider=lambda: "PRIVATE_ACCESS_TOKEN")
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     run = tmp_path / "handoff"
     attempt = run / "requests/ch001/attempt-01"
     records = [read_json(path) for path in sorted(attempt.glob("http-*.request.json"))]

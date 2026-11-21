@@ -67,10 +67,12 @@ def chapter_overlap_seconds(report):
     start = vision["start_offset_seconds"]
     end = start + vision["elapsed_seconds"]
     total = 0.0
-    for step in stages["notes"]["steps"]:
-        if step["name"].startswith("chapter/"):
-            began = step["start_offset_seconds"]
-            total += max(0.0, min(end, began + step["elapsed_seconds"]) - max(start, began))
+    for stage in report["steps"]:
+        if stage["name"] == "notes":
+            for step in stage["steps"]:
+                if step["name"].startswith("chapter/"):
+                    began = step["start_offset_seconds"]
+                    total += max(0.0, min(end, began + step["elapsed_seconds"]) - max(start, began))
     return total
 
 
@@ -167,7 +169,7 @@ def record_run(command, *, job_argument="job"):
             job = Path(parameters.bind(*args, **kwargs).arguments[job_argument]).resolve()
             with diagnostic_run(job, command), timed_step(command) as step:
                 result = function(*args, **kwargs)
-                if command == "notes" and result == job / "handoff":
+                if command == "notes" and result in (job / "handoff", job / "logical/handoff"):
                     step["status"] = "handoff"
                 return result
 

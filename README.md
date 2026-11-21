@@ -1,7 +1,7 @@
 # shad-helper
 
 A CLI that turns Russian lecture recordings into detailed, evidence-grounded LaTeX
-notes and PDF. Audio files and video soundtracks share local transcription;
+notes and PDFs in chronological and logical order. Audio files and video soundtracks share local transcription;
 video frames also supply text, formulas, and cropped instructional illustrations.
 Notes include equations, code, generated teaching illustrations, timestamps, and review items.
 
@@ -68,10 +68,20 @@ show each worker's current chapter, activity, and elapsed processing time for th
 and the lecture so far. Redirected output records chapter and phase transitions.
 Audio-only runs proceed from transcription to notes.
 
-Once all chapters and extraction finish, the pipeline renders `JOB/notes/<name>.pdf` and
-generates `JOB/anki/<name>.apkg`. Both use the recording's filename without its last
-extension, preserving spaces, punctuation, and case. For example, `Lecture 2.1.mp4`
-produces `notes/Lecture 2.1.pdf` and `anki/Lecture 2.1.apkg` inside its job directory.
+By default, `run` and `notes` generate both editions from the same extraction.
+Each edition gets a separate notes-model draft per uncached chapter. In video runs
+the chronological draft overlaps frame extraction and the logical draft follows.
+
+| Edition | Editable LaTeX | PDF |
+| --- | --- | --- |
+| Chronological | `JOB/notes/chronological/main.tex` | `JOB/notes/chronological/<name>.pdf` |
+| Logical | `JOB/notes/logical/main.tex` | `JOB/notes/logical/<name>-logical.pdf` |
+
+Pass `--order chronological` or `--order logical` to generate a single edition.
+The full pipeline creates one `JOB/anki/<name>.apkg` from the chronological PDF
+when both are selected, or from the selected PDF in a single-edition run.
+The name comes from the recording's filename without its last extension, preserving
+spaces, punctuation, and case.
 Jobs without a recorded media path use the job directory name.
 If a notes chapter needs manual input, Qwen finishes the
 lecture and the job saves a complete handoff. The batch then advances to the next input.
@@ -112,7 +122,7 @@ Cached checkpoints record this run's lookup time with status `cached`; they do n
 reuse the original generation duration. Failed/interrupted steps retain elapsed time.
 The report updates as steps finish and replaces the previous invocation's report;
 no history directories are created. A full `run` keeps all four stages together,
-and `notes --rebuild` keeps notes generation and PDF rendering together. Even a
+and `notes` keeps notes generation and PDF rendering together. Even a
 rejected stage invocation writes its failed diagnostic report without publishing
 new pipeline output. Existing `handoff/run.json` retains the notes-specific result.
 
@@ -395,13 +405,14 @@ the input byte cap; no proof or evidence is truncated to hit a page count. Actua
 pagination depends on formulas and diagrams. Administrative-only chapters may
 have `blocks: []`; their intervals stay in the outline but get no PDF heading.
 
-PDF sections follow lecture chronology: chapters are ordered by their start time,
-and blocks retain their sequence within each chapter. Every new block has a broad
-`topic`, such as nearest neighbors, linear regression, or merge sort. Only adjacent
-blocks with matching topics share a section, including across chapter boundaries.
-Returning to a topic after another topic starts a later section. Matching ignores
-case and extra whitespace. Chapter intervals remain in `notes.json` for provenance.
-Legacy blocks without a topic use their chapter title.
+In the chronological edition, blocks follow the lecture and only adjacent blocks
+on the same topic share a section. Returning to a topic starts a later section.
+The logical edition omits the chronological-order paragraph from the notes prompt.
+It collects all blocks on the same topic into one section across the entire lecture.
+Sections follow the first appearance of each topic. Within a section, blocks keep
+the logical draft's sequence across chapters. Topic matching ignores case and
+extra whitespace. Legacy blocks without a topic use their chapter title.
+Each edition retains chapter intervals and evidence references in its own `notes.json`.
 
 Definitions, theorem statements, and proofs use `definition`, `theorem`, and
 `proof` blocks, rendered with LaTeX `amsthm` environments. Definitions and theorems
@@ -506,17 +517,24 @@ and compare later runs without treating removed or changed bad images as fixes.
 Ordinary source citations create no footnotes; only marked uncertainty does.
 The PDF has a compact title followed by topical sections, and no review
 appendix. Review issues remain available in the JSON files and through `review`.
-Figures stay in source order beside the surrounding text and do not introduce
-sections by themselves. Prose uses `figure_refs` with stable figure block IDs;
+Figures stay with the surrounding material in chronological notes and follow their
+topic in logical notes. Prose uses `figure_refs` with stable figure block IDs;
 the renderer supplies numbered links and updates them after consolidation.
 Transcription warnings are informational: inspect or correct them before notes
 when needed. They are ignored by note generation rather than carried into review.
 
-Outputs are `notes.json`, `review.json`, and editable `notes/` LaTeX sources.
-`notes` regenerates the project. `--rebuild` first deletes `notes/`, `notes.json`,
+Each edition has its own `notes.json`, `review.json`, outline, chapter checkpoints,
+and handoff. These live under `JOB/` for chronological notes and `JOB/logical/` for
+logical notes. The editable LaTeX projects live under `JOB/notes/<order>/`. The first logical draft uses
+the job's saved outline if present. Both editions read the job's original evidence
+and share content-addressed illustration assets.
+`notes` regenerates the selected projects. `--rebuild` first deletes each selected
+edition's LaTeX project, `notes.json`,
 `review.json`, `outline.json`, the entire `handoff/` including old run archives,
 `checkpoints/notes/`, `checkpoints/notes_candidates/`, `checkpoints/notes_final/`,
-`illustration-crops/`, and `illustration-verification/`. This happens before job
+and `checkpoints/chapter-pipeline/`. Rebuilding both editions also clears shared
+illustration crops, stitches, and verification caches. A single-edition rebuild
+retains those shared caches when the other edition has saved work. Cleanup happens before job
 compatibility or input validation and before model calls. Manual TeX edits, the
 old PDF, and custom outline changes in these paths are removed. A failed rebuild
 does not restore any deleted files.
@@ -537,7 +555,7 @@ before saving its synthesis checkpoint. This requires `latexmk` and LuaLaTeX.
 A compilation failure during a generation attempt retries the whole attempt, up
 to the shared limit above. Missing compilers stop immediately. If all attempts fail,
 the handoff reports the chapter and compiler error, with a block ID when available.
-Each attempt's `response.json` and `latex-check/notes/` retain its response, editable
+Each attempt's `response.json` and `latex-check/` retain its response, editable
 sources, and compiler logs locally.
 Compiler diagnostics are not sent to OpenAI. Checkpoints created before this check
 are regenerated once; successfully checked chapters are reused on later runs.
@@ -577,7 +595,7 @@ Export without network calls:
 UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/audio-lecture --manual
 ```
 
-For each chapter listed in the job's `outline.json`, attach
+For each edition, open its handoff directory. For each chapter in its `outline.json`, attach
 `handoff/inputs/CHAPTER_ID/context.json` and the shared
 `handoff/inputs/response-schema.json` in ChatGPT, then paste that chapter's
 `prompt.txt`. If `images.json` is present, also attach its listed PNGs with their
@@ -592,9 +610,11 @@ and cached chapters.
 Save JSON replies without Markdown fences as `CHAPTER_ID.json`:
 
 ```sh
-UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/audio-lecture --import replies/
+UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/audio-lecture --order chronological --import replies/chronological/
+UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/audio-lecture --order logical --import replies/logical/
 ```
 
+An import without `--order` uses the supplied text for both layouts.
 All expected replies must be present. A complete combined response can also
 be imported with `--import response.json`. Automatic and manual responses use
 the same schema and evidence validation. Imports undergo the same illustration
@@ -607,6 +627,7 @@ verification failures retry on rerun without regenerating cached candidate chapt
 
 ```sh
 UV_CACHE_DIR=.cache/uv uv run shad-helper review jobs/audio-lecture
+UV_CACHE_DIR=.cache/uv uv run shad-helper review jobs/audio-lecture --order logical
 ```
 
 Correct transcription in `evidence.json` before regenerating notes.
@@ -625,8 +646,11 @@ Resolutions survive imports only while issue and evidence match.
 Review commands resolve note issues only; they do not edit evidence or extraction
 warnings. Editing the diagnostic report does not invalidate notes or rendering.
 
-Rendering preserves sources and produces `notes/<name>.pdf`, `notes/qa/` page
-previews, and `notes/render-report.json`. Inspect previews for clipped text,
+Rendering recompiles all existing editions by default. On the first render of an
+older project, it copies the editable sources, including manual edits, into
+`JOB/notes/<order>/` and compiles them there. Use `render JOB --order logical` for one project.
+Each PDF has its own `qa/` page previews, `source-map.json`, and `render-report.json`.
+Inspect previews for clipped text,
 labels, equations, and glyphs. Compilation errors retain logs and sources.
 Changed evidence requires regeneration/import before rendering.
 TeX references are confined to declared sources, code, and copied PNG assets;
@@ -682,8 +706,8 @@ any project failed. Options apply to every project; `--pdf` requires a single
 project. Repeated destinations, including symlink aliases, are rejected before
 generation starts.
 
-The default input is `JOB/notes/<name>.pdf`. Older jobs with `JOB/notes/main.pdf`
-also work. The command sends the complete PDF to
+The default input is `JOB/notes/chronological/<name>.pdf`. Older jobs with a
+chronological PDF directly under `JOB/notes/` also work. The command sends the complete PDF to
 `gpt-6-astra` using the API key or ChatGPT login described above and the explicit
 OpenAI proxy. It includes text and page images. For generated lecture PDFs it also
 sends a catalog of the saved note blocks and their PDF page ranges to identify
@@ -761,7 +785,7 @@ boundaries. Model additions are marked and their references identify the premise
 A separately supplied PDF has no assumed connection to the job's recording; its
 report explicitly marks timestamps as unavailable.
 
-`render` writes `JOB/notes/source-map.json`, binding block IDs and page ranges to
+`render` writes `JOB/notes/<order>/source-map.json`, binding block IDs and page ranges to
 the exact PDF hash and lecture evidence. Missing, stale, or invalid references
 stop lecture export. For projects generated before source maps were introduced,
 back up any manual TeX corrections, run `notes JOB --import JOB/notes.json` to

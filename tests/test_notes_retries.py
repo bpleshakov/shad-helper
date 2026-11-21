@@ -56,9 +56,9 @@ def isolate_generation(monkeypatch):
     delays = []
     monkeypatch.setattr(notes.time, "sleep", delays.append)
 
-    def write_project(job, payload):
-        destination = job / "notes" / "main.tex"
-        destination.parent.mkdir(exist_ok=True)
+    def write_project(job, payload, *, order):
+        destination = order.project(job) / "main.tex"
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text("test project", encoding="utf-8")
         return destination
 
@@ -77,8 +77,8 @@ def test_chapter_succeeds_on_third_retry_with_identical_request(
             raise error_type("Temporary failure", code="server_error")
 
     client = FakeClient(fail_first_three)
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
-    assert result == tmp_path / "notes/main.tex"
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
+    assert result == tmp_path / "notes/chronological/main.tex"
     assert client.attempts == {"ch001": 4}
     assert isolate_generation == [5, 10, 20]
     assert all(call == client.calls[0] for call in client.calls)
@@ -96,7 +96,7 @@ def test_exhausted_retries_export_handoff_without_failed_checkpoint(
         raise error_type(f"Temporary failure {attempt}", code="server_error")
 
     client = FakeClient(fail)
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert result == tmp_path / "handoff"
     assert client.attempts == {"ch001": 4}
     assert isolate_generation == [5, 10, 20]
@@ -116,14 +116,16 @@ def test_successful_chapters_remain_cached_after_later_chapter_exhaustion(
             raise ResponseError("Temporary failure", code="server_error")
 
     failed = FakeClient(fail_second)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=failed) == tmp_path / "handoff"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=failed) == tmp_path / "handoff"
     assert failed.attempts == {"ch001": 1, "ch002": 4}
     saved = (tmp_path / "checkpoints/notes/ch001.json").read_bytes()
     assert not (tmp_path / "checkpoints/notes/ch002.json").exists()
     assert isolate_generation == [5, 10, 20]
 
     resumed = FakeClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=resumed).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=resumed).exists()
     assert resumed.attempts == {"ch002": 1}
     assert (tmp_path / "checkpoints/notes/ch001.json").read_bytes() == saved
     assert not (tmp_path / "handoff/status.json").exists()
@@ -137,7 +139,8 @@ def test_each_chapter_gets_its_own_three_retries(tmp_path, isolate_generation):
             raise ResponseError("Temporary failure", code="server_error")
 
     client = FakeClient(fail_first_three)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert client.attempts == {"ch001": 4, "ch002": 4}
     assert isolate_generation == [5, 10, 20, 5, 10, 20]
 
@@ -153,7 +156,8 @@ def test_invalid_chapter_reply_is_retried_before_checkpointing(tmp_path, isolate
             return reply
 
     client = FakeClient(invalid_first)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert client.attempts == {"ch001": 2}
     assert isolate_generation == [5]
     assert read_json(tmp_path / "checkpoints/notes/ch001.json")["result"]["chapters"][0][
@@ -168,13 +172,14 @@ def test_request_and_compilation_failures_share_retry_limit(tmp_path, monkeypatc
         if attempt == 1:
             raise ResponseError("Temporary failure", code="server_error")
 
-    def fail_compilation(result, evidence, folder):
+    def fail_compilation(result, evidence, folder, *, order):
         compilations.append(folder)
         raise LatexCompilationError("Missing $ inserted.")
 
     monkeypatch.setattr("shad_helper.rendering.validate_chapter_latex", fail_compilation)
     client = FakeClient(fail_first_request)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client) == tmp_path / "handoff"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client) == tmp_path / "handoff"
     assert client.attempts == {"ch001": 4}
     assert len(compilations) == 3
     assert isolate_generation == [5, 10, 20]
@@ -193,7 +198,8 @@ def test_typed_context_limit_splits_immediately_without_retry_delay(
             raise error_type("Context limit", code="context_length_exceeded")
 
     client = FakeClient(fail_large)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     assert len(client.calls) == 3
     assert all(count == 1 for count in client.attempts.values())
     assert isolate_generation == []

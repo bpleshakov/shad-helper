@@ -27,8 +27,8 @@ def media(tmp_path):
 def stages(monkeypatch):
     calls = Mock()
     calls.extract.side_effect = lambda source, job, **kwargs: job / "evidence.json"
-    calls.generate_notes.side_effect = lambda job, state, **kwargs: job / "notes" / "main.tex"
-    calls.render.side_effect = lambda job, **kwargs: job / "notes" / "main.pdf"
+    calls.generate_notes.side_effect = lambda job, state, **kwargs: job / "notes/chronological" / "main.tex"
+    calls.render.side_effect = lambda job, **kwargs: job / "notes/chronological" / "main.pdf"
 
     def export(job, state, *, minimum_position, **kwargs):
         write_json(job / "anki" / "report.json", {
@@ -54,9 +54,9 @@ def test_runs_all_stages_for_each_file_and_forwards_options(media, stages, tmp_p
         expected.extend([
             call.extract(source, job, language="en", start=10, duration=30,
                          vision_model="35b", vision_mode=mode, chapters=ANY),
-            call.generate_notes(job, state, rebuild=True, proxy="http://localhost:8080"),
-            call.render(job, rebuild=True),
-            call.generate_anki(job, state, pdf=job / "notes" / "main.pdf", rebuild=True,
+            call.generate_notes(job, state, rebuild=True, proxy="http://localhost:8080", order="both"),
+            call.render(job, rebuild=True, order="both"),
+            call.generate_anki(job, state, pdf=job / "notes/chronological" / "main.pdf", rebuild=True,
                                proxy="http://localhost:8080", anki_collection=collection,
                                minimum_position=1 if index == 0 else 103),
         ])
@@ -184,11 +184,11 @@ def test_stage_failure_stops_only_affected_job_and_batch_continues(
 
 def test_handoff_stops_before_stale_rendered_artifacts(media, stages, tmp_path, capsys):
     first_job = pipeline._jobs(media[:1], tmp_path / "out")[0][1]
-    (first_job / "notes").mkdir(parents=True)
-    (first_job / "notes" / "main.tex").write_text("stale source")
-    (first_job / "notes" / "main.pdf").write_bytes(b"stale PDF")
+    (first_job / "notes/chronological").mkdir(parents=True)
+    (first_job / "notes/chronological" / "main.tex").write_text("stale source")
+    (first_job / "notes/chronological" / "main.pdf").write_bytes(b"stale PDF")
     stages.generate_notes.side_effect = lambda job, state, **kwargs: (
-        job / "handoff" if job == first_job else job / "notes" / "main.tex")
+        job / "handoff" if job == first_job else job / "notes/chronological" / "main.tex")
     assert not pipeline.run_pipeline(media[:2], tmp_path / "out", tmp_path / "auth")
     assert stages.render.call_count == stages.generate_anki.call_count == 1
     assert stages.render.call_args.args[0] != first_job
@@ -199,7 +199,7 @@ def test_failed_job_does_not_reset_position_cursor(media, stages, tmp_path):
     original = stages.render.side_effect
     attempted = 0
 
-    def render(job):
+    def render(job, **kwargs):
         nonlocal attempted
         attempted += 1
         if attempted == 2:
@@ -243,9 +243,9 @@ def test_batch_exports_real_independent_packages_with_disjoint_positions(
     monkeypatch.setattr(pipeline, "extract", lambda source, job, **kwargs:
                         write_json(job / "evidence.json", {"media": {"path": str(source)}}))
     monkeypatch.setattr(pipeline, "generate_notes",
-                        lambda job, state, **kwargs: job / "notes" / "main.tex")
+                        lambda job, state, **kwargs: job / "notes/chronological" / "main.tex")
 
-    def render(job):
+    def render(job, **kwargs):
         pdf = rendered_pdf(job)
         pdf.parent.mkdir(parents=True)
         with pymupdf.open() as document:

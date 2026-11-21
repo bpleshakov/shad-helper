@@ -37,8 +37,8 @@ def figure_job(tmp_path):
 
 def test_original_screenshot_bytes_export_without_pdf_or_raw_evidence(figure_job):
     job, sources, _ = figure_job
-    assets = anki_figures.load_figure_assets(job, sources)
-    exported = anki_figures.export_figure(job, assets["shot"], job / "staging")
+    assets = anki_figures.load_figure_assets(job / "notes", sources)
+    exported = anki_figures.export_figure(job / "notes", assets["shot"], job / "staging")
     assert exported.read_bytes() == (job / "notes/figures/illustration-shot.png").read_bytes()
     assert assets["shot"]["illustration_id"] == "frame_1_ill01"
     assert assets["shot"]["illustration_crop_id"] == "crop_hash"
@@ -49,7 +49,7 @@ def test_original_screenshot_bytes_export_without_pdf_or_raw_evidence(figure_job
 
 def test_diagram_exports_managed_latex_not_original_camera_crop(figure_job, monkeypatch):
     job, sources, _ = figure_job
-    assets = anki_figures.load_figure_assets(job, sources)
+    assets = anki_figures.load_figure_assets(job / "notes", sources)
     calls = []
 
     def render(content, folder):
@@ -60,7 +60,7 @@ def test_diagram_exports_managed_latex_not_original_camera_crop(figure_job, monk
         return preview
 
     monkeypatch.setattr(anki_figures, "render_diagram_preview", render)
-    exported = anki_figures.export_figure(job, assets["drawing"], job / "staging")
+    exported = anki_figures.export_figure(job / "notes", assets["drawing"], job / "staging")
     assert calls == [(job / "notes/figures/diagram-drawing.tex").read_text()]
     assert exported.read_bytes() == b"rendered diagram"
 
@@ -72,7 +72,7 @@ def test_legacy_manifest_resolves_exact_declared_filenames(figure_job):
         block.pop("figure_asset")
     manifest["source_blocks"] = list(sources["blocks"].values())
     write_json(job / "notes/project.json", manifest)
-    assets = anki_figures.load_figure_assets(job, sources)
+    assets = anki_figures.load_figure_assets(job / "notes", sources)
     assert assets["shot"]["path"] == "figures/illustration-shot.png"
     assert assets["drawing"]["path"] == "figures/diagram-drawing.tex"
 
@@ -86,7 +86,7 @@ def test_legacy_unrefined_screenshot_uses_illustration_id(figure_job):
     (job / "notes/figures/illustration-shot.png").rename(job / "notes" / relative)
     manifest["image_files"] = [relative]
     write_json(job / "notes/project.json", manifest)
-    assert anki_figures.load_figure_assets(job, sources)["shot"]["path"] == relative
+    assert anki_figures.load_figure_assets(job / "notes", sources)["shot"]["path"] == relative
 
 
 @pytest.mark.parametrize("kind", ["shot", "drawing"])
@@ -94,7 +94,7 @@ def test_missing_original_asset_fails_instead_of_pdf_fallback(figure_job, kind):
     job, sources, _ = figure_job
     (job / "notes" / sources["blocks"][kind]["figure_asset"]["path"]).unlink()
     with pytest.raises(ValueError, match="asset is missing"):
-        anki_figures.load_figure_assets(job, sources)
+        anki_figures.load_figure_assets(job / "notes", sources)
 
 
 def test_ambiguous_legacy_assets_are_rejected(figure_job):
@@ -104,31 +104,31 @@ def test_ambiguous_legacy_assets_are_rejected(figure_job):
     manifest["tex_files"].append("figures/diagram-shot.tex")
     write_json(job / "notes/project.json", manifest)
     with pytest.raises(ValueError, match="ambiguous"):
-        anki_figures.load_figure_assets(job, sources)
+        anki_figures.load_figure_assets(job / "notes", sources)
 
 
 def test_asset_modified_since_render_is_rejected(figure_job):
     job, sources, _ = figure_job
     (job / "notes/figures/illustration-shot.png").write_bytes(b"edited")
     with pytest.raises(ValueError, match="changed; run render"):
-        anki_figures.load_figure_assets(job, sources)
+        anki_figures.load_figure_assets(job / "notes", sources)
 
 
 def test_asset_modified_during_export_is_rejected(figure_job):
     job, sources, _ = figure_job
-    assets = anki_figures.load_figure_assets(job, sources)
+    assets = anki_figures.load_figure_assets(job / "notes", sources)
     (job / "notes/figures/illustration-shot.png").write_bytes(b"edited")
     with pytest.raises(ValueError, match="changed during Anki export"):
-        anki_figures.export_figure(job, assets["shot"], job / "staging")
+        anki_figures.export_figure(job / "notes", assets["shot"], job / "staging")
 
 
 def test_corrupt_legacy_image_is_rejected_without_pdf_fallback(figure_job):
     job, sources, _ = figure_job
     sources["blocks"]["shot"].pop("figure_asset")
     (job / "notes/figures/illustration-shot.png").write_bytes(b"not a PNG")
-    descriptor = anki_figures.load_figure_assets(job, sources)["shot"]
+    descriptor = anki_figures.load_figure_assets(job / "notes", sources)["shot"]
     with pytest.raises(ValueError, match="invalid PNG"):
-        anki_figures.export_figure(job, descriptor, job / "staging")
+        anki_figures.export_figure(job / "notes", descriptor, job / "staging")
 
 
 def test_legacy_drawing_changed_since_source_map_is_rejected(figure_job):
@@ -136,16 +136,16 @@ def test_legacy_drawing_changed_since_source_map_is_rejected(figure_job):
     sources["blocks"]["drawing"].pop("figure_asset")
     (job / "notes/figures/diagram-drawing.tex").write_text("different drawing")
     with pytest.raises(ValueError, match="drawing changed"):
-        anki_figures.load_figure_assets(job, sources)
+        anki_figures.load_figure_assets(job / "notes", sources)
 
 
 @pytest.mark.parametrize("relative", ["../outside.png", "/tmp/outside.png"])
 def test_descriptor_cannot_export_outside_project(figure_job, relative):
     job, sources, _ = figure_job
-    descriptor = anki_figures.load_figure_assets(job, sources)["shot"]
+    descriptor = anki_figures.load_figure_assets(job / "notes", sources)["shot"]
     descriptor["path"] = relative
     with pytest.raises(ValueError, match="escapes"):
-        anki_figures.export_figure(job, descriptor, job / "staging")
+        anki_figures.export_figure(job / "notes", descriptor, job / "staging")
 
 
 def test_symlink_asset_cannot_escape_project(figure_job):
@@ -155,7 +155,7 @@ def test_symlink_asset_cannot_escape_project(figure_job):
     asset.rename(outside)
     asset.symlink_to(outside)
     with pytest.raises(ValueError, match="escapes"):
-        anki_figures.load_figure_assets(job, sources)
+        anki_figures.load_figure_assets(job / "notes", sources)
 
 
 def test_nonlecture_and_nonfigure_sources_need_no_project(tmp_path):
@@ -205,4 +205,4 @@ def test_source_map_hashes_actual_assets_after_manual_edit(figure_job, monkeypat
     assert mapped["blocks"]["drawing"]["figure_asset"]["sha256"] == sha256_file(path)
     assert mapped["blocks"]["drawing"]["figure_asset"]["sha256"] != (
         manifest["source_blocks"][1]["figure_asset"]["sha256"])
-    assert anki_figures.load_figure_assets(job, mapped)["drawing"]["sha256"] == sha256_file(path)
+    assert anki_figures.load_figure_assets(job / "notes", mapped)["drawing"]["sha256"] == sha256_file(path)

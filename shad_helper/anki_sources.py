@@ -8,17 +8,22 @@ from urllib.parse import quote
 from .anki_models import get_models
 from .anki_schema import note_fields
 from .illustrations import illustration_index
-from .jobs import fingerprint, read_json, rendered_pdf
+from .jobs import NoteOrder, fingerprint, read_json
 
 
 def load_lecture_sources(job: Path, pdf: Path, pdf_hash: str) -> dict | None:
     # A separately supplied PDF has no implied relationship to this job's video.
     source = pdf.resolve()
-    if source != (job / "notes/main.pdf").resolve() and source != rendered_pdf(job).resolve():
+    job = job.resolve()
+    for edition in NoteOrder:
+        if (source.name in ("main.pdf", edition.pdf(job).name)
+                and source.parent in (edition.project(job), edition.workspace(job) / "notes")):
+            break
+    else:
         return None
-    path = job / "notes/source-map.json"
+    path = source.parent / "source-map.json"
     if not path.exists():
-        if (job / "notes/project.json").exists():
+        if (source.parent / "project.json").exists():
             raise ValueError("PDF source map is missing. Regenerate the notes project "
                              "from notes.json and run render before Anki generation.")
         return None
@@ -37,7 +42,7 @@ def load_lecture_sources(job: Path, pdf: Path, pdf_hash: str) -> dict | None:
     # A figure can cite its managed crop directly; its time belongs to the parent frame.
     times.update({identifier: {"start": item["timestamp"], "end": item["timestamp"]}
                   for identifier, item in illustration_index(evidence).items()})
-    return {"blocks": mapping["blocks"], "times": times,
+    return {"blocks": mapping["blocks"], "times": times, "order": edition,
             "media": evidence.get("media", {}).get("path")}
 
 

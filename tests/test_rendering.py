@@ -335,7 +335,7 @@ class RenderingTests(unittest.TestCase):
                 self.notes["chapters"][0]["blocks"][0]["figure_refs"] = references
                 with self.assertRaises(rendering.RenderError):
                     self.project()
-                self.assertFalse((self.job / "notes/main.tex").exists())
+                self.assertFalse((self.job / "notes/chronological/main.tex").exists())
         self.notes["chapters"][0]["blocks"][0]["figure_refs"] = []
         self.notes["chapters"][0]["blocks"][3]["figure_refs"] = ["diagram-1"]
         with self.assertRaises(rendering.RenderError):

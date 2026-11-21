@@ -189,9 +189,11 @@ def test_cli_reports_spending_after_success_failure_and_interrupt(
         model.complete("Instructions", "Chapter")
         if failure is not None:
             raise failure
-        return job / "notes/main.tex"
+        return job / "notes/chronological/main.tex"
 
     monkeypatch.setitem(sys.modules, "shad_helper.notes", SimpleNamespace(generate_notes=generate))
+    monkeypatch.setitem(sys.modules, "shad_helper.rendering", SimpleNamespace(
+        render=Mock(return_value=Path("main.pdf"))))
     if isinstance(failure, KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             cli.main(["notes", str(tmp_path)])
@@ -202,8 +204,6 @@ def test_cli_reports_spending_after_success_failure_and_interrupt(
     assert "estimated API cost $0.013200" in output
 
     # A second command in the same process must start at zero.
-    monkeypatch.setitem(sys.modules, "shad_helper.rendering", SimpleNamespace(
-        render=Mock(return_value=Path("main.pdf"))))
     assert cli.main(["render", str(tmp_path)]) == 0
     assert "estimated API cost $0.000000" in capsys.readouterr().err
 
@@ -217,9 +217,11 @@ def test_cli_batch_combines_projects_and_counts_plan_usage_separately(
 
     def generate(job, *args, **kwargs):
         next(clients).complete("Instructions", "Chapter")
-        return job / "notes/main.tex"
+        return job / "notes/chronological/main.tex"
 
     monkeypatch.setitem(sys.modules, "shad_helper.notes", SimpleNamespace(generate_notes=generate))
+    monkeypatch.setitem(sys.modules, "shad_helper.rendering", SimpleNamespace(
+        render=Mock(return_value=Path("main.pdf"))))
     assert cli.main(["notes", *(str(tmp_path / str(index)) for index in range(3))]) == 0
     output = capsys.readouterr()
     assert "3 completed, 0 failed" in output.out

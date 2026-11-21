@@ -9,7 +9,7 @@ from pathlib import Path
 from .anki import generate_anki
 from .chapter_pipeline import ChapterPipeline
 from .extraction import extract
-from .jobs import read_json
+from .jobs import note_orders, read_json
 from .notes import generate_notes
 from .rendering import render
 from .run_diagnostics import chapter_overlap_seconds, diagnostic_run
@@ -41,9 +41,10 @@ def _jobs(media: list[Path], out: Path) -> list[tuple[Path, Path]]:
 def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str = "ru",
                  start: float = 0.0, duration: float | None = None,
                  vision_model: str = DEFAULT_VISION_MODEL, vision_mode: str = "frames",
-                 rebuild: bool = False,
+                 rebuild: bool = False, order: str = "both",
                  proxy: str | None = None, anki_collection: Path | None = None) -> bool:
     jobs = _jobs(media, out)
+    orders = note_orders(order)
     completed, next_position = 0, 1
     for number, (source, job) in enumerate(jobs, 1):
         label = f"[{number}/{len(jobs)}] {source} (job {job})"
@@ -51,21 +52,27 @@ def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str
         try:
             with diagnostic_run(job, "run") as report:
                 print(f"{label}: {stage}", flush=True)
-                with ChapterPipeline(job, state_dir, rebuild=rebuild, proxy=proxy) as chapters:
+                with ChapterPipeline(job, state_dir, rebuild=rebuild, proxy=proxy, order=order) as chapters:
                     extract(source, job, language=language, start=start, duration=duration,
                             vision_model=vision_model, vision_mode=vision_mode, chapters=chapters)
                     stage = "notes"
                 if chapters.worker is None:
                     print(f"{label}: {stage}", flush=True)
-                    result = generate_notes(job, state_dir, rebuild=rebuild, proxy=proxy)
+                    result = generate_notes(job, state_dir, rebuild=rebuild, proxy=proxy, order=order)
                 else:
                     report["chapter_worker_overlap_seconds"] = chapter_overlap_seconds(report)
                     result = chapters.result
-                if result.resolve() != job / "notes" / "main.tex":
+                if result.resolve() != orders[0].project(job) / "main.tex":
                     raise RuntimeError(f"Notes require manual completion: {result}")
+                # The video worker drafted the first edition while frames were being extracted.
+                if chapters.worker is not None:
+                    for edition in orders[1:]:
+                        result = generate_notes(job, state_dir, rebuild=rebuild, proxy=proxy, order=edition)
+                        if result.resolve() != edition.project(job) / "main.tex":
+                            raise RuntimeError(f"Notes require manual completion: {result}")
                 stage = "render"
                 print(f"{label}: {stage}", flush=True)
-                pdf = render(job, rebuild=True) if rebuild else render(job)
+                pdf = render(job, rebuild=rebuild, order=order)
                 stage = "anki"
                 print(f"{label}: {stage}", flush=True)
                 package = generate_anki(job, state_dir, pdf=pdf, rebuild=rebuild, proxy=proxy,

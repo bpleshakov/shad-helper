@@ -85,10 +85,10 @@ def test_printed_illustrations_reach_notes_and_portable_assets(tmp_path):
     assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
     block = read_json(tmp_path / "notes.json")["chapters"][0]["blocks"][0]
     assert block["kind"] == "screenshot" and block["illustration_id"] == "f0_ill01"
-    manifest = read_json(tmp_path / "notes/project.json")
+    manifest = read_json(tmp_path / "notes/chronological/project.json")
     assert manifest["image_files"] == ["figures/illustration-f0_ill01.png"]
     source = tmp_path / "illustrations/f0_ill01.png"
-    assert (tmp_path / "notes" / manifest["image_files"][0]).read_bytes() == source.read_bytes()
+    assert (tmp_path / "notes/chronological" / manifest["image_files"][0]).read_bytes() == source.read_bytes()
     assert client.verifications == 0 and not client.image_requests
     assert read_json(tmp_path / "review.json")["ready"]
     context, images = client.calls[0]
@@ -118,7 +118,7 @@ def test_generated_drawing_uses_its_views_and_speech_and_reaches_pdf_and_anki(tm
             if instructions == DRAWING_CHECK:
                 assert images[-1][0] == "GENERATED" and images[-1][1].read_bytes() == output.getvalue()
                 assert evidence["segments"][2]["text"] in text
-            if instructions != notes.INSTRUCTIONS:
+            if instructions not in (notes.INSTRUCTIONS, notes.LOGICAL_INSTRUCTIONS):
                 if "SOURCE_01" in schema["properties"]:
                     return {key: {"verdict": "pass", "reason": "Тот же рисунок."}
                             for key in schema["required"]}
@@ -141,19 +141,20 @@ def test_generated_drawing_uses_its_views_and_speech_and_reaches_pdf_and_anki(tm
             return output.getvalue()
 
     client = DrawingClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).is_file()
     assert len(client.image_requests) == 1
     context, images = client.image_requests[0]
     assert context["transcript"] == evidence["segments"][:3]
     assert [(label.split()[0], path.read_bytes()) for label, path in images] == [
         (role, (tmp_path / "illustrations" / name).read_bytes())
         for role, name in [("PRIMARY", "f1_ill01.png"), ("VIEW", "f0_ill01.png")]]
-    project = tmp_path / "notes"
+    project = tmp_path / "notes/chronological"
     result = read_json(tmp_path / "notes.json")
     prose, drawing, slide = result["chapters"][0]["blocks"]
     assert (drawing["kind"], slide["kind"]) == ("illustration", "screenshot")
     assert prose["figure_refs"] == [drawing["id"]] and not result["issues"]
     source_blocks = read_json(project / "project.json")["source_blocks"]
+    assert (tmp_path / "notes/logical/figures" / f"generated-{drawing['id']}.png").read_bytes() == output.getvalue()
     assert resolve_generated_image(tmp_path, evidence, drawing).read_bytes() == output.getvalue()
     with pytest.raises(ValueError, match="does not match its source"):
         resolve_generated_image(tmp_path, evidence, {**drawing, "illustration_id": slide["illustration_id"]})
@@ -165,8 +166,8 @@ def test_generated_drawing_uses_its_views_and_speech_and_reaches_pdf_and_anki(tm
             assert any(pix.width == 97 and pix.height == 53 and pix.pixel(0, 0) == (0, 0, 255)
                        for pix in pixmaps)
         sources = read_json(project / "source-map.json")["blocks"]
-    assets = anki_figures.load_figure_assets(tmp_path, {"blocks": sources})
-    assert anki_figures.export_figure(tmp_path, assets[drawing["id"]], tmp_path / "cards").read_bytes() == output.getvalue()
+    assets = anki_figures.load_figure_assets(project, {"blocks": sources})
+    assert anki_figures.export_figure(project, assets[drawing["id"]], tmp_path / "cards").read_bytes() == output.getvalue()
     assert (project / assets[slide["id"]]["path"]).read_bytes() == (tmp_path / "illustrations/f2_ill01.png").read_bytes()
 
     imported = tmp_path / "saved-reply.json"
@@ -308,7 +309,7 @@ def test_rejected_generated_figure_uses_only_a_publishable_source(
 
     monkeypatch.setattr("shad_helper.illustration_verification.refine_crop", refine)
     client = RejectImage()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     result = read_json(tmp_path / "notes.json")
     chapter = result["chapters"][0]
     assert purposes == ["illustration", "screenshot"] and len(client.image_requests) == 2
@@ -416,7 +417,8 @@ def test_import_accepts_final_coverage_and_references_to_a_later_figure(tmp_path
 
     monkeypatch.setattr("shad_helper.openai_client.PlanClient", ImportClient)
     monkeypatch.setattr(rendering, "validate_chapter_latex", lambda *args, **kwargs: None)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", imported=imported).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", imported=imported).exists()
     result = read_json(tmp_path / "notes.json")
     assert result["chapters"][0]["blocks"][0]["figure_refs"] == [target]
     assert result["chapters"][0]["illustration_coverage"][0]["block_id"] == target
@@ -440,12 +442,12 @@ def test_false_candidates_are_explicitly_excluded_without_losing_real_figure(tmp
             return reply
 
     client = FilteringClient()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client) == tmp_path / "notes/main.tex"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client) == tmp_path / "notes/chronological/main.tex"
     [chapter] = read_json(tmp_path / "notes.json")["chapters"]
     assert [block["illustration_id"] for block in chapter["blocks"]] == ["f1_ill01"]
     assert chapter["illustration_coverage"][0] == {
         "illustration_id": "f0_ill01", "block_id": "", "exclusion_reason": reason}
-    assert read_json(tmp_path / "notes/project.json")["image_files"] == ["figures/illustration-f1_ill01.png"]
+    assert read_json(tmp_path / "notes/chronological/project.json")["image_files"] == ["figures/illustration-f1_ill01.png"]
     assert read_json(tmp_path / "review.json")["ready"]
     assert client.verifications == 0
     assert (tmp_path / "evidence.json").read_bytes() == evidence_bytes
@@ -531,7 +533,8 @@ def test_more_than_24_unique_images_stay_in_one_chapter(tmp_path, duration, coun
     outline = notes.default_outline(evidence)
     assert notes._bounded_outline(evidence, outline, job=tmp_path) == outline
     client = Client()
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client) == tmp_path / "notes/main.tex"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client) == tmp_path / "notes/chronological/main.tex"
     assert len(client.calls) == 1
     context, images = client.calls[0]
     expected = [f"f{number}_ill01" for number in range(count)]
@@ -559,7 +562,7 @@ def test_unavailable_verification_retries_automatically_without_regenerating_not
         context = notes.chapter_context(evidence, notes.default_outline(evidence)["chapters"][0])
         write_json(tmp_path / "reply.json", chapter_reply(context, drawn=True))
         kwargs["imported"] = tmp_path / "reply.json"
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client, **kwargs)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client, **kwargs)
     first = read_json(tmp_path / "notes.json")
     assert first["chapters"][0]["blocks"][0]["kind"] == ("diagram" if imported else "illustration")
     assert not first["issues"] and read_json(tmp_path / "review.json")["ready"]
@@ -567,7 +570,7 @@ def test_unavailable_verification_retries_automatically_without_regenerating_not
         "attempts": 2, "retry_needed": False}
     assert len(client.calls) == (0 if imported else 1) and client.verifications == 2
     assert len(client.image_requests) == (0 if imported else 1)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client, **kwargs)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client, **kwargs)
     assert client.verifications == 2
     assert read_json(tmp_path / "handoff/verification/status.json")["attempts"] == 1
 
@@ -585,7 +588,7 @@ def test_verifier_outage_has_bounded_automatic_retry(tmp_path, monkeypatch):
             return super().complete(instructions, text, schema, images=images)
 
     client = Unavailable(drawn=True)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == 1 and client.verifications == 2
     assert read_json(tmp_path / "handoff/verification/status.json") == {
         "attempts": 2, "retry_needed": True}
@@ -639,7 +642,7 @@ def test_reconciliation_retries_original_figures_once(tmp_path, monkeypatch):
         return result, True
 
     monkeypatch.setattr("shad_helper.illustration_verification.reconcile_illustrations", reconcile)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=Client())
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=Client())
     assert seen == [2, 2]
     assert len(read_json(tmp_path / "notes.json")["chapters"][0]["blocks"]) == 2
     assert read_json(tmp_path / "handoff/figure-reconciliation/status.json") == {
@@ -659,7 +662,7 @@ def test_rebuild_refreshes_visual_caches_and_preserves_stage_inputs(tmp_path, mo
     client = Client(drawn=True)
     legacy_run = tmp_path / "handoff/runs/legacy"
     write_json(legacy_run / "run.json", {"mode": "automatic"})
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     preserved = [tmp_path / name for name in (
         "evidence.json", "review-resolutions.json",
         "illustrations/f0_ill01.png", "frame0.png", "checkpoints/anki.json",
@@ -671,19 +674,20 @@ def test_rebuild_refreshes_visual_caches_and_preserves_stage_inputs(tmp_path, mo
     for path in stale:
         write_json(path, {"stale": True})
 
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == client.verifications == 1
     assert all(path.exists() for path in stale)
     assert read_json(tmp_path / "outline.json") == outline
     assert legacy_run.exists()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client, rebuild=True)
+    notes.generate_notes(tmp_path, tmp_path / "auth",
+                         order="chronological", client=client, rebuild=True)
     assert len(client.calls) == client.verifications == 2
     assert all(not path.exists() for path in stale)
     assert all(path.read_bytes() == content for path, content in before.items())
     assert not (tmp_path / "handoff/runs").exists()
     assert read_json(tmp_path / "outline.json") == notes.default_outline(evidence)
 
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == client.verifications == 2
 
 
@@ -717,9 +721,9 @@ def test_unreadable_visual_candidate_still_produces_reviewable_crop(tmp_path):
 def test_crop_content_change_invalidates_candidate_cache(tmp_path):
     prepare(tmp_path)
     client = Client()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     prepare(tmp_path, identical=True)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == 2
 
 
@@ -767,7 +771,7 @@ def test_model_drawing_proposal_uses_verified_source_without_retry(
             return reply
 
     client = SourceClient()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     result = read_json(tmp_path / "notes.json")
     block = result["chapters"][0]["blocks"][0]
     assert block["kind"] == expected and block["content"] == "Стрелка из A в B."
@@ -808,7 +812,7 @@ def test_native_context_attachments_match_manual_export_and_bind_actual_pixels(t
     evidence = prepare(tmp_path)
     [frame] = add_native_frames(tmp_path, evidence)
     client = Client()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     [(_, images)] = client.calls
     records = read_json(tmp_path / "handoff/inputs/ch001/images.json")
     assert records[1] == {
@@ -816,7 +820,7 @@ def test_native_context_attachments_match_manual_export_and_bind_actual_pixels(t
         "label": "SOURCE_FRAME f0 (context only)", "file": "images/source-frame-f0.png",
         "sha256": sha256_file(frame)}
     assert images[1] == (records[1]["label"], frame.read_bytes())
-    notes.generate_notes(tmp_path, tmp_path / "auth", manual=True)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", manual=True)
     manual_records = read_json(tmp_path / "handoff/inputs/ch001/images.json")
     assert manual_records == records
     exported = tmp_path / "handoff/inputs/ch001" / records[1]["file"]
@@ -827,12 +831,12 @@ def test_native_frame_pixel_change_invalidates_notes_candidate_cache(tmp_path):
     evidence = prepare(tmp_path)
     [frame] = add_native_frames(tmp_path, evidence)
     client = Client()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == 1
     evidence_bytes = (tmp_path / "evidence.json").read_bytes()
     Image.new("RGB", (160, 100), "green").save(frame)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == 2
     assert (tmp_path / "evidence.json").read_bytes() == evidence_bytes
     assert client.calls[1][1][1][1] == frame.read_bytes()
@@ -930,7 +934,7 @@ def test_import_unpublishes_shared_figure_without_dangling_chapter_references(
     compiled = []
     monkeypatch.setattr(rendering, "validate_chapter_latex",
                         lambda part, *args, **kwargs: compiled.append(part))
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", imported=imported,
+    assert notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", imported=imported,
                                 client=Client()).exists()
     result = notes.validate_notes(read_json(tmp_path / "notes.json"), evidence, finalized=True)
     assert len(compiled) == 2

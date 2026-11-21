@@ -2,7 +2,7 @@
 
 Implemented for full video runs. Runtime priority 4, 19 November 2026.
 
-For a video lecture, `shad-helper run` starts drafting chapter 1 as soon as its visual evidence is ready. A single local Qwen worker continues through the remaining chapters while a single notes worker runs GPT, verifies illustrations, makes repairs, and checks chapter LaTeX. Both workers process chapters in lecture order. The last successful notes job publishes the combined project and releases it to the PDF renderer. [Optimization priority 4](speed_up.md#4-overlap-chapter-vision-and-notes)
+For a video lecture, `shad-helper run` starts drafting chapter 1 as soon as its visual evidence is ready. A single local Qwen worker continues through the remaining chapters while a single notes worker runs GPT, verifies illustrations, makes repairs, and checks chapter LaTeX. Both workers process chapters in lecture order. By default this builds the chronological edition. The logical edition then uses the completed extraction and its own chapter checkpoints. With `--order logical`, the overlapping worker drafts that edition directly. [Optimization priority 4](speed_up.md#4-overlap-chapter-vision-and-notes)
 
 ## Execution order
 

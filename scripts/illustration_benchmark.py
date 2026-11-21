@@ -60,12 +60,14 @@ def locate(roots, name):
 
 def snapshot(job):
     notes = read_json(job / "notes.json")
-    source_map = read_json(job / "notes/source-map.json")
-    pdf_hash = file_digest(rendered_pdf(job))
+    pdf = rendered_pdf(job)
+    project = pdf.parent
+    source_map = read_json(project / "source-map.json")
+    pdf_hash = file_digest(pdf)
     if pdf_hash != source_map["pdf_sha256"]:
         raise ValueError(f"PDF/source-map mismatch: {job}")
     pairs = re.findall(r"\\newlabel\{fig:([^}]+)\}\{\{(\d+)\}",
-                       (job / "notes/main.aux").read_text(encoding="utf-8"))
+                       (project / "main.aux").read_text(encoding="utf-8"))
     numbers = {identifier: int(number) for identifier, number in pairs}
     if len(numbers) != len(pairs) or len(set(numbers.values())) != len(numbers):
         raise ValueError(f"Duplicate figure numbering: {job}")
@@ -83,8 +85,8 @@ def snapshot(job):
                for key in ("kind", "content", "illustration_id", "illustration_crop_id")):
             raise ValueError(f"Notes/source-map mismatch: {job}/{identifier}")
         asset = source["figure_asset"]
-        path = (job / "notes" / asset["path"]).resolve()
-        if not path.is_relative_to((job / "notes").resolve()):
+        path = (project / asset["path"]).resolve()
+        if not path.is_relative_to(project.resolve()):
             raise ValueError(f"Figure asset outside notes: {path}")
         asset_hash = file_digest(path)
         if asset_hash != asset["sha256"]:

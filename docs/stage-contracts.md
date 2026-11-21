@@ -79,9 +79,9 @@ transcript, prompts, model settings, and the returned PNG hash. Temporary verifi
 failures are retried on rerun from the cached candidate. Ordinary legacy chapters
 retain `checkpoints/notes/`.
 
-The version 2 project manifest adds optional `image_files`. The renderer copies
-screenshots into `notes/figures/illustration-<ID>.png` and generated images into
-`notes/figures/generated-<block ID>.png`, emits confined
+The version 2 project manifest adds optional `image_files`. Within each edition's
+project, the renderer copies screenshots into `figures/illustration-<ID>.png`
+and generated images into `figures/generated-<block ID>.png`, emits confined
 `includegraphics` references, and preserves source anchors. The copied project
 renders without original crops. Model-authored drawing code cannot load files.
 Chapter checks accept the original asset job as their asset source.
@@ -132,8 +132,8 @@ Existing time splitting and complete manual handoff handle oversized contexts.
 | Review | `review`, optionally `--resolve` | Clean evidence, notes, review files and project | Resolution ledger, updated note issues and review metadata | A named note issue has an explicit correction recorded |
 | Render | `render` | Existing LaTeX project, manifest, current evidence | PDF, page previews, report and compiler files | PDF compilation and page preview generation both complete |
 
-The main stage boundary is `evidence.json` → `notes.json` → the files declared
-by `notes/project.json` → `notes/<name>.pdf`. The worker files and checkpoints
+Each edition uses `evidence.json` to produce its own `notes.json`. Its
+`JOB/notes/<order>/project.json` lists the sources for its PDF. The worker files and checkpoints
 support extraction and resume. Transcript copies support inspection. The handoff
 files provide an alternative way to obtain the same note response format.
 
@@ -209,7 +209,8 @@ JOB/
 ├── notes.json
 ├── review.json
 ├── review-resolutions.json                   # after an explicit resolution
-└── notes/
+├── notes/logical/                            # logical LaTeX project and <name>-logical.pdf
+└── notes/chronological/
     ├── project.json
     ├── main.tex
     ├── chapters/section-001.tex
@@ -309,7 +310,7 @@ The numeric width is a minimum, and timestamps are rounded to microseconds for
 the ID. Version 4 requires IDs to be unique across speech and visuals.
 
 Media and WAV paths stored in extraction artifacts are absolute local paths.
-Manifest paths are relative to `JOB/notes/`. Moving a job does not automatically
+Manifest paths are relative to `JOB/notes/<order>/`. Moving a job does not automatically
 rewrite absolute paths.
 
 ### Hashes and checkpoints
@@ -1493,7 +1494,7 @@ single chapter checkpoint is reused.
 `notes --rebuild` deletes these stage-owned paths before job compatibility checks,
 input validation, or model calls:
 
-- `notes/`, including editable TeX, figures/code, PDF, QA, source map, logs and auxiliaries;
+- each selected `notes/<order>/` project, including editable TeX, figures/code, PDF, QA, source map, logs and auxiliaries;
 - `notes.json`, `review.json`, and `outline.json`;
 - the entire `handoff/`, including current diagnostics, operator files, and legacy run archives;
 - `checkpoints/notes/`, `checkpoints/notes_candidates/`, and `checkpoints/notes_final/`;
@@ -1617,12 +1618,15 @@ Times are absolute, floored to whole seconds, deduplicated and sorted; more than
 three times are compacted to their earliest/latest range. Review explanations
 are not printed as an appendix or separate warning passages.
 
-The writer orders chapters by `start` and preserves each chapter's block sequence.
-Only adjacent blocks with matching `topic` names share a section, including across
-processing chapters. Names are compared case-insensitively after collapsing
-whitespace. Returning to a topic after another topic starts a later section;
-blocks are never moved back to an earlier section. Different topic names are not
-merged semantically. Blank or missing legacy topics fall back to the chapter title.
+The writer reads chapters in order of `start`. The chronological edition combines
+adjacent blocks with matching `topic` names into sections. The logical edition
+combines every occurrence of a topic across the lecture, in first-appearance
+order. Each topic retains its draft's block sequence. Names are compared
+case-insensitively after collapsing whitespace. Blank or missing legacy topics
+fall back to the chapter title. The logical draft uses the same chapter prompt
+with the chronological-order paragraph removed. Its notes JSON, review, handoff
+and checkpoints live under `JOB/logical/`. Each edition's LaTeX project lives
+under `JOB/notes/<order>/`. Project filenames below are relative to that directory.
 Chapters and timestamps remain in `notes.json`; section boundaries do not change
 evidence or review provenance.
 
@@ -1632,7 +1636,7 @@ either the LaTeX files directly or an edited note JSON imported through
 `--import`. Directly editing `notes.json` without importing does not rebuild
 the project.
 
-### notes/project.json
+### project.json
 
 The complete manifest shape is:
 
@@ -1687,7 +1691,7 @@ Normal synthesis has evidence and writes a fingerprint string. The low-level
 project writer can produce null if no evidence file exists.
 
 Each block has invisible PDF destinations `shad-block-ID` and `shad-end-ID`.
-After compilation, `notes/source-map.json` stores schema version `1`, the PDF's
+After compilation, `source-map.json` stores schema version `1`, the PDF's
 SHA-256, `evidence_fingerprint`, and blocks keyed by ID with one-based
 `page_start`, `page_end`, and the start `anchor`. Diagram anchors stay inside
 the floating figure. A missing destination fails rendering. Old projects without
@@ -1726,7 +1730,7 @@ appear as separate flags. `draft` is derived from this list during generation;
 the renderer also derives its report's draft flag from the list.
 
 The writer appends diagram files and section files while traversing the
-chronological sections; consumers must use the manifest rather than assume a sorted file
+edition's sections; consumers must use the manifest rather than assume a sorted file
 list. Ordinary regeneration may leave obsolete files on disk. Only declared
 files belong to the current compilation contract. Regeneration removes the
 obsolete generator-owned `review.tex` from earlier projects.
@@ -1738,7 +1742,7 @@ declared references, and source restrictions are checked during rendering.
 Editing a fingerprint manually does not validate that a project represents
 the current evidence.
 
-### notes/main.tex
+### main.tex
 
 This is the LuaLaTeX entry point. It contains:
 
@@ -1746,7 +1750,7 @@ This is the LuaLaTeX entry point. It contains:
 2. The marked draft footer region.
 3. Document start and a compact centered escaped lecture title.
 4. Body content on the same page, without a table of contents or forced page break.
-5. `\input{chapters/section-001.tex}` entries in lecture chronology.
+5. `\input{chapters/section-001.tex}` entries in the edition's section order.
 6. An inline glossary section when terms exist.
 7. Document end.
 
@@ -1768,7 +1772,7 @@ literal markers:
 For ready notes, the region between the markers is empty. Preserve both markers
 when editing `main.tex` so a later resolution can refresh the footer.
 
-### notes/chapters/section-001.tex
+### chapters/section-001.tex
 
 Each section file contains one broad topic heading and its blocks in their
 original relative order, without a processing-interval heading. Ordinary text is escaped for LaTeX.
@@ -1792,7 +1796,7 @@ Section files contain body content rather than their own document preamble.
 Their filenames are sequential by rendered topic, independent of processing
 chapter IDs, and they must be declared in `project.json`.
 
-### notes/figures/diagram-ch001_diagram.tex
+### figures/diagram-ch001_diagram.tex
 
 There is one file per diagram block, named `diagram-<block ID>.tex`. Its content
 is UTF-8 TeX for an inline TikZ picture, optionally containing PGFPlots axes,
@@ -1802,7 +1806,7 @@ The section wraps the diagram reference in a `figure`, centers it, and writes
 the escaped block caption. The manifest lists the diagram in `tex_files`.
 External image files and external plot data are unsupported.
 
-### notes/code/ch001_code.txt
+### code/ch001_code.txt
 
 There is one UTF-8 file per code block, named `<block ID>.txt`. Content is the
 block's exact code string, without Markdown fences or an added newline. The
@@ -1815,7 +1819,7 @@ language-specific syntax highlighting.
 ### Project validation
 
 Before compilation, the renderer requires all manifest references to remain
-inside `JOB/notes/`. Absolute paths, `..` traversal, and symbolic-link
+inside `JOB/notes/<order>/`. Absolute paths, `..` traversal, and symbolic-link
 components are rejected. TeX inputs must reference declared TeX files, and
 `\VerbatimInput` must reference declared code files. References use literal
 braced paths; dynamically constructed paths are unsupported.
@@ -1856,7 +1860,8 @@ Rendering checks job compatibility and manifest version, compares the current
 full evidence fingerprint, validates the project, and requires `latexmk`
 and `lualatex`. It does not regenerate source files from `notes.json`.
 
-Compilation runs from `JOB/notes/`:
+Compilation runs from each selected edition's project directory,
+`JOB/notes/chronological/` or `JOB/notes/logical/`.
 
 ~~~sh
 latexmk -norc -lualatex -latexoption=-no-shell-escape \
@@ -1868,11 +1873,13 @@ has a 600-second timeout. Existing output paths are checked for confinement
 before invoking the compiler.
 The PDF render requested by `notes --rebuild` adds `-gg` for a clean compilation.
 
-### `notes/<name>.pdf`
+### Published PDFs
 
 The published PDF and the Anki package use the filename stem of `evidence.json`'s
 `media.path`, or the job directory name when there is no recording path.
-After validating the compiler output, rendering publishes it under this name.
+The chronological PDF is published as `notes/chronological/<name>.pdf` and the logical PDF as
+`notes/logical/<name>-logical.pdf`. Both projects include an editable `main.tex`,
+a separate source map, compiler logs and QA previews.
 The PDF includes a compact title, broad topical sections,
 and optional glossary, without a standalone title/contents page or review appendix.
 Definitions and theorems are numbered within each section; proofs have their own
@@ -1887,7 +1894,7 @@ File existence alone is not
 evidence that the current render succeeded. The report records the latest
 attempt once rendering has entered its report-writing phase.
 
-### notes/qa/page-001.png
+### qa/page-001.png
 
 PyMuPDF produces one PNG for every PDF page, numbered from 1 with a minimum
 three-digit width. A scale of 1.5 pixels per PDF point gives a nominal 108 dpi.
@@ -1899,7 +1906,7 @@ some pages from that attempt. Compilation and rasterization do not establish
 correct mathematical content or a readable layout; inspect the page images
 for clipping, labels, equations, and missing glyphs.
 
-### notes/render-report.json
+### render-report.json
 
 A successful report has this shape:
 
@@ -1943,7 +1950,7 @@ new report. Unexpected exceptions can also leave a failed report without an
 `error` field. Do not treat an old report as the result of an attempt that
 failed before initialization.
 
-### notes/compiler-output.log and notes/main.log
+### compiler-output.log and main.log
 
 `compiler-output.log` captures the combined stdout and stderr from the
 latexmk invocation. It is replaced when compilation starts. `main.log` is

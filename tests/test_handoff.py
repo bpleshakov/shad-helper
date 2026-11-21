@@ -29,11 +29,12 @@ def test_success_saves_handoff_and_run_archive_without_opening_network(tmp_path,
     if mode == "import":
         imported = tmp_path / "reply.json"
         write_json(imported, reply)
-        result = notes.generate_notes(tmp_path, tmp_path / "auth", imported=imported)
+        result = notes.generate_notes(tmp_path, tmp_path / "auth",
+                                      order="chronological", imported=imported)
     else:
         client = Mock(model="fake")
         client.complete.side_effect = [reply]
-        result = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+        result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
         assert client.complete.call_count == 1
     assert result.exists() and read_json(tmp_path / "review.json")["ready"]
     folder = tmp_path / "handoff"
@@ -62,11 +63,11 @@ def test_reasoning_effort_changes_invalidate_chapter_caches(tmp_path, monkeypatc
              "evidence_ids": ["speech"]}]}], "glossary": [], "issues": []}
     client = Mock(model="fake")
     client.complete.side_effect = [reply, reply]
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert client.complete.call_count == 1
     monkeypatch.setattr(openai_client, "DEFAULT_REASONING_EFFORT", "medium")
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert client.complete.call_count == 2
 
 def test_handoff_exports_three_distinct_input_types(tmp_path):
@@ -115,10 +116,11 @@ def test_manual_inputs_match_automatic_request_contents(tmp_path):
         {**outline["chapters"][0], "blocks": [
             {"id": "ch001_b1", "kind": "text", "content": "Определение",
              "evidence_ids": ["speech"]}]}], "glossary": [], "issues": []}
-    folder = notes.generate_notes(tmp_path, tmp_path / "auth", manual=True)
+    folder = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", manual=True)
     client = Mock(model="fake")
     client.complete.return_value = reply
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).exists()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).exists()
     instructions, prompt = client.complete.call_args.args
     assert instructions == (folder / "inputs/ch001/prompt.txt").read_text()
     assert json.loads(prompt) == read_json(folder / "inputs/ch001/context.json")

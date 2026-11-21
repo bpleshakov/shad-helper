@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 def parser() -> argparse.ArgumentParser:
+    from .jobs import NoteOrder
     from .vision_config import DEFAULT_VISION_MODEL, VISION_MODELS
 
     result = argparse.ArgumentParser(description="Local Russian lecture extraction and LaTeX notes")
@@ -34,7 +35,7 @@ def parser() -> argparse.ArgumentParser:
                          help="Local video model: 35b (default), 9b, 4b, or off for audio only")
     extract.add_argument("--vision-mode", choices=("frames", "video"), default="frames",
                          help="Separate frame requests (default) or native video batches")
-    notes = commands.add_parser("notes", help="Generate notes or export/import a ChatGPT handoff")
+    notes = commands.add_parser("notes", help="Build editable notes and PDFs or export/import a ChatGPT handoff")
     notes.add_argument("jobs", nargs="+", type=Path, metavar="JOB",
                        help="Project directories to process sequentially, in order")
     mode = notes.add_mutually_exclusive_group()
@@ -42,7 +43,7 @@ def parser() -> argparse.ArgumentParser:
     mode.add_argument("--import", dest="imported", type=Path,
                       help="JSON response or chapter replies folder for a single project")
     notes.add_argument("--rebuild", action="store_true",
-                       help="Delete notes/render artifacts before starting, then regenerate notes and PDF")
+                       help="Delete notes/render artifacts before starting, then regenerate the selected editions")
     render = commands.add_parser("render", help="Compile editable LaTeX and create PDF QA images")
     render.add_argument("job", type=Path)
     review = commands.add_parser("review", help="Show review issues or record a verified correction")
@@ -73,6 +74,13 @@ def parser() -> argparse.ArgumentParser:
                      help="Delete notes/render and Anki artifacts before rebuilding each stage")
     run.add_argument("--anki-collection", type=Path,
                      help="Anki collection.anki2 to read positions from (default: unique local profile)")
+    for command in (notes, run):
+        command.add_argument("--order", choices=("both", *NoteOrder), default="both",
+                             help="Lecture notes editions to generate (default: both)")
+    render.add_argument("--order", choices=("both", *NoteOrder),
+                        help="Lecture notes editions to compile (default: all existing projects)")
+    review.add_argument("--order", choices=tuple(NoteOrder), type=NoteOrder,
+                        default=NoteOrder.CHRONOLOGICAL, help="Lecture notes edition to review")
     for command in (check, login, notes, anki, run):
         command.add_argument("--openai-proxy", default=argparse.SUPPRESS,
                              help="HTTP/HTTPS proxy URL for OpenAI requests")
@@ -159,6 +167,7 @@ def _run(args) -> int:
                           start=args.start, duration=args.duration, vision_model=args.vision_model,
                           vision_mode=args.vision_mode))
         elif args.command == "notes":
+            from .jobs import note_orders
             from .notes import generate_notes
             from .run_diagnostics import diagnostic_run
             batch = len(args.jobs) > 1
@@ -180,16 +189,16 @@ def _run(args) -> int:
                     with diagnostic_run(job, "notes"):
                         result = generate_notes(job, args.state_dir, imported=args.imported,
                                                 manual=args.manual, rebuild=args.rebuild,
-                                                proxy=args.openai_proxy)
-                        if (not args.manual and (batch or args.rebuild)
-                                and result.resolve() != (job / "notes" / "main.tex").resolve()):
-                            raise RuntimeError(f"Notes require manual completion: {result}")
-                        if args.rebuild and not args.manual:
+                                                proxy=args.openai_proxy, order=args.order)
+                        if not args.manual:
                             from .rendering import render
+                            primary = note_orders(args.order)[0].project(job.resolve())
+                            if result.resolve() != primary / "main.tex":
+                                raise RuntimeError(f"Notes require manual completion: {result}")
                             stage = "render"
                             if batch:
                                 print(f"{label}: {stage}", flush=True)
-                            result = render(job, rebuild=True)
+                            result = render(job, rebuild=args.rebuild, order=args.order)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError,
                         ModuleNotFoundError) as exc:
                     if not batch:
@@ -204,19 +213,20 @@ def _run(args) -> int:
             return 0 if completed == len(args.jobs) else 1
         elif args.command == "render":
             from .rendering import render
-            print(render(args.job))
+            print(render(args.job, order=args.order))
         elif args.command == "review":
             from .jobs import check_job, read_json, validate_evidence
             check_job(args.job)
             validate_evidence(read_json(args.job / "evidence.json"))
+            workspace = args.order.workspace(args.job)
             if args.resolve:
                 if not args.resolution:
                     raise ValueError("--resolve requires --resolution describing your correction")
                 from .notes import resolve_issue
-                resolve_issue(args.job, args.resolve, args.resolution)
-            path = args.job / "review.json"
+                resolve_issue(args.job, args.resolve, args.resolution, order=args.order)
+            path = workspace / "review.json"
             if not path.exists():
-                path = args.job / "notes.json"
+                path = workspace / "notes.json"
             data = read_json(path) if path.exists() else {"issues": []}
             issues = data.get("issues", [])
             for issue in issues:
@@ -264,7 +274,7 @@ def _run(args) -> int:
                                      language=args.language, start=args.start,
                                      duration=args.duration, vision_model=args.vision_model,
                                      vision_mode=args.vision_mode,
-                                     rebuild=args.rebuild, proxy=args.openai_proxy,
+                                     rebuild=args.rebuild, proxy=args.openai_proxy, order=args.order,
                                      anki_collection=args.anki_collection)
             return 0 if completed else 1
         return 0

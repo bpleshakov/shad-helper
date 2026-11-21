@@ -10,8 +10,7 @@ from .schemas import FIGURE_KINDS
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 
 
-def _asset_path(job: Path, relative: str) -> Path:
-    root = job.resolve() / "notes"
+def _asset_path(root: Path, relative: str) -> Path:
     path = root / relative
     if (root.is_symlink() or Path(relative).is_absolute() or ".." in Path(relative).parts
             or path.is_symlink() or not path.resolve().is_relative_to(root.resolve())):
@@ -21,7 +20,7 @@ def _asset_path(job: Path, relative: str) -> Path:
     return path
 
 
-def load_figure_assets(job: Path, sources: dict | None) -> dict[str, dict]:
+def load_figure_assets(project: Path, sources: dict | None) -> dict[str, dict]:
     """Bind figure block IDs to portable assets from the rendered notes project."""
     if sources is None:
         return {}
@@ -29,9 +28,9 @@ def load_figure_assets(job: Path, sources: dict | None) -> dict[str, dict]:
     has_figures = any(block.get("illustration_id") or block.get("figure_asset")
                       or block.get("kind") in FIGURE_KINDS
                       for block in blocks.values())
-    if not (job / "notes/project.json").exists() and not has_figures:
+    if not (project / "project.json").exists() and not has_figures:
         return {}
-    manifest = read_json(_asset_path(job, "project.json"))
+    manifest = read_json(_asset_path(project, "project.json"))
     if manifest.get("version") != 2:
         raise ValueError("Unsupported notes project for figure export")
     declared = {"diagram": set(manifest.get("tex_files", [])),
@@ -64,7 +63,7 @@ def load_figure_assets(job: Path, sources: dict | None) -> dict[str, dict]:
         metadata = block.get("figure_asset")
         if metadata and metadata.get("path") != relative:
             raise ValueError(f"Figure {identifier} asset does not match the notes project")
-        path = _asset_path(job, relative)
+        path = _asset_path(project, relative)
         digest = sha256_file(path)
         if metadata:
             if metadata.get("sha256") != digest:
@@ -80,9 +79,9 @@ def load_figure_assets(job: Path, sources: dict | None) -> dict[str, dict]:
     return assets
 
 
-def export_figure(job: Path, descriptor: dict, staging_dir: Path) -> Path:
+def export_figure(project: Path, descriptor: dict, staging_dir: Path) -> Path:
     """Copy an original PNG or render its accepted TikZ source as a standalone PNG."""
-    path = _asset_path(job, descriptor["path"])
+    path = _asset_path(project, descriptor["path"])
     digest = descriptor["sha256"]
     if sha256_file(path) != digest:
         raise ValueError(f"Figure {descriptor['block_id']} asset changed during Anki export")

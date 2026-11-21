@@ -79,15 +79,15 @@ class NotesContextTests(unittest.TestCase):
             write_json(job / "evidence.json", source)
             write_json(job / "notes.json", notes)
             write_project(job, dict(notes, evidence_index=evidence_index(source)))
-            chapter = job / "notes/chapters/section-001.tex"
+            chapter = job / "notes/chronological/chapters/section-001.tex"
             edited = chapter.read_text() + "\nРучная правка.\n"
             chapter.write_text(edited)
             resolve_issue(job, "issue1", "Проверен индекс")
             self.assertEqual(chapter.read_text(), edited)
             self.assertFalse((job / "notes/review.tex").exists())
-            self.assertEqual(read_json(job / "notes/project.json")["issues"][0]["status"], "resolved")
-            self.assertNotIn("ЧЕРНОВИК", (job / "notes/main.tex").read_text())
-            self.assertEqual(read_json(job / "notes/project.json")["evidence_fingerprint"],
+            self.assertEqual(read_json(job / "notes/chronological/project.json")["issues"][0]["status"], "resolved")
+            self.assertNotIn("ЧЕРНОВИК", (job / "notes/chronological/main.tex").read_text())
+            self.assertEqual(read_json(job / "notes/chronological/project.json")["evidence_fingerprint"],
                              fingerprint(read_json(job / "evidence.json")))
 
 
@@ -172,15 +172,17 @@ class NotesValidationTests(unittest.TestCase):
             response_file = job / "response.json"
             write_json(response_file, response)
             with patch.dict(os.environ, {"SHAD_HELPER_OPENAI_PROXY": ""}):
-                folder = generate_notes(job, job / "auth", manual=True)
+                folder = generate_notes(job, job / "auth", order="chronological", manual=True)
                 self.assertEqual(folder, job / "handoff")
                 self.assertTrue((folder / "inputs/ch001/prompt.txt").exists())
                 self.assertFalse(list(folder.rglob("*.pdf")))
                 self.assertEqual(read_json(folder / "run.json")["mode"], "manual")
                 write_json(folder / "status.json", {"status": "manual_required"})
                 with patch("shad_helper.notes.export_handoff", wraps=export_handoff) as export:
-                    path = generate_notes(job, job / "auth", imported=response_file)
-                export.assert_called_once_with(job, data, read_json(job / "outline.json"), contexts={})
+                    path = generate_notes(job, job / "auth",
+                                          order="chronological", imported=response_file)
+                export.assert_called_once_with(job, data, read_json(job / "outline.json"),
+                                               contexts={}, order="chronological")
                 context = read_json(folder / "inputs/ch001/context.json")
                 self.assertEqual(context["chapter"]["title"], "Матрицы")
                 self.assertEqual(context["segments"], [data["segments"][0]])

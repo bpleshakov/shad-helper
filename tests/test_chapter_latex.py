@@ -67,15 +67,15 @@ def test_compile_failure_retries_fresh_responses_and_retains_each_attempt(
         return Mock(returncode=1)
 
     monkeypatch.setattr(rendering, "_run_latex", compile_response)
-    result = notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
-    assert result == tmp_path / ("notes/main.tex" if recovers else "handoff")
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
+    assert result == tmp_path / ("notes/chronological/main.tex" if recovers else "handoff")
     assert len(client.calls) == 4
     assert retry_delays == [5, 10, 20]
     assert all(call == client.calls[0] for call in client.calls)
     assert len(set(roots)) == 4
     for number, root in enumerate(roots, 1):
         folder = tmp_path / f"handoff/requests/ch001/attempt-{number:02d}"
-        assert root == folder / "latex-check/notes"
+        assert root == folder / "latex-check/notes/chronological"
         assert read_json(folder / "call.json") == read_json(attempt(tmp_path) / "call.json")
         assert read_json(folder / "response.json")["chapters"][0]["blocks"][1][
             "content"] == f"x={number - 1}"
@@ -102,12 +102,13 @@ def test_missing_compiler_stops_generation_locally(
     monkeypatch.setattr(rendering, "validate_chapter_latex", chapter_latex_checker)
     monkeypatch.setattr(rendering.shutil, "which", lambda name: None)
     client = Client("x=0")
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client) == tmp_path / "handoff"
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client) == tmp_path / "handoff"
     assert len(client.calls) == 1
     assert retry_delays == []
     assert not (tmp_path / "checkpoints/notes/ch001.json").exists()
     assert "requires latexmk and LuaLaTeX" in read_json(tmp_path / "handoff/status.json")["reason"]
-    assert (attempt(tmp_path) / "latex-check/notes/main.tex").is_file()
+    assert (attempt(tmp_path) / "latex-check/notes/chronological/main.tex").is_file()
 
 
 @pytest.mark.skipif(not shutil.which("latexmk") or not shutil.which("lualatex"),
@@ -125,7 +126,8 @@ def test_real_cases_failure_then_correction_and_cache(
         client.content = malformed.replace(r"\\[-1,1]", r"\\{[-1,1]}")
 
     monkeypatch.setattr(notes.time, "sleep", correct_next_response)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).is_file()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).is_file()
     assert len(client.calls) == 2
     assert client.calls[0] == client.calls[1]
     assert retry_delays == [5]
@@ -134,13 +136,13 @@ def test_real_cases_failure_then_correction_and_cache(
     assert "Chapter ch001" in error
     assert "block ch001_b2" in error
     assert "Illegal unit of measure" in error
-    assert (folder / "latex-check/notes/compiler-output.log").is_file()
+    assert (folder / "latex-check/notes/chronological/compiler-output.log").is_file()
 
     assert read_json(tmp_path / "checkpoints/notes/ch001.json")["result"]["chapters"][0][
         "blocks"][1]["content"] == client.content
     assert not (tmp_path / "handoff/status.json").exists()
     second = folder.parent / "attempt-02"
-    pdf = second / "latex-check/notes/main.pdf"
+    pdf = second / "latex-check/notes/chronological/main.pdf"
     assert pdf.read_bytes().startswith(b"%PDF")
     assert not (pdf.parent / "qa").exists()
     assert read_json(folder / "response.json")["chapters"][0]["blocks"][1][
@@ -149,7 +151,8 @@ def test_real_cases_failure_then_correction_and_cache(
         "content"] == client.content
 
     monkeypatch.setattr(rendering, "validate_chapter_latex", Mock(side_effect=AssertionError("Cached")))
-    assert notes.generate_notes(tmp_path, tmp_path / "auth", client=client).is_file()
+    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+                                order="chronological", client=client).is_file()
     assert len(client.calls) == 2
     assert not attempt(tmp_path).exists()
     assert not (tmp_path / "handoff/runs").exists()
@@ -173,5 +176,5 @@ def test_valid_row_spacing_and_other_rendered_blocks(tmp_path, chapter_latex_che
     ])
     result["glossary"] = [{"term": "Вектор", "definition": r"Элемент \(\mathbb{R}^d\)."}]
     chapter_latex_checker(result, evidence, tmp_path / "check")
-    assert (tmp_path / "check/notes/main.pdf").is_file()
-    assert (tmp_path / "check/notes/figures/diagram-ch001_b4.tex").is_file()
+    assert (tmp_path / "check/notes/chronological/main.pdf").is_file()
+    assert (tmp_path / "check/notes/chronological/figures/diagram-ch001_b4.tex").is_file()

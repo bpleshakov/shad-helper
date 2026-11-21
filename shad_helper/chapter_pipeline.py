@@ -26,7 +26,9 @@ from .illustration_verification import (
 from .illustrations import chapter_assets, illustration_index
 from .jobs import (
     VIDEO_EVIDENCE_VERSION,
+    NoteOrder,
     fingerprint,
+    note_orders,
     read_json,
     sha256_file,
     verification_files,
@@ -86,11 +88,14 @@ def _policy():
 
 
 class ChapterPipeline:
-    def __init__(self, job, state_dir, *, proxy=None, rebuild=False):
+    def __init__(self, job, state_dir, *, proxy=None, rebuild=False, order="both"):
         self.job, self.state_dir = Path(job).resolve(), state_dir
         self.proxy, self.rebuild = proxy, rebuild
-        self.root = self.job / "checkpoints" / "chapter-pipeline"
-        self.handoff = self.job / "handoff"
+        self.selection = order
+        self.order = note_orders(order)[0]
+        self.workspace = self.order.workspace(self.job)
+        self.root = self.workspace / "checkpoints" / "chapter-pipeline"
+        self.handoff = self.workspace / "handoff"
         self.progress = ChapterProgress()
         self.ready = SimpleQueue()
         self.cancel = NotesCancellation()
@@ -103,14 +108,14 @@ class ChapterPipeline:
 
     def start(self, evidence, request):
         if self.rebuild:
-            notes.reset_notes(self.job)
-        saved = notes.load_outline(self.job, evidence)
+            notes.reset_notes(self.job, self.selection)
+        saved = notes.load_outline(self.job, evidence, self.order)
         path = self.root / "plan.json"
         base = _base_outline(saved, read_json(path)["base"] if path.exists() else None)
         self.outline = deepcopy(saved)
-        write_json(self.job / "outline.json", saved)
+        write_json(self.workspace / "outline.json", saved)
         notes.clear_handoff(self.handoff)
-        notes.prepare_handoff(self.job, self.outline)
+        notes.prepare_handoff(self.job, self.outline, self.order)
         self.transcript = evidence
         self.frames = [{"id": item["id"], "timestamp": item["timestamp"],
                         "sha256": sha256_file(Path(item["image"]))} for item in request["items"]]
@@ -238,7 +243,7 @@ class ChapterPipeline:
                 with chapter_assets(self.job, manifest, self.frames):
                     if state is None:
                         client = PlanClient(self.state_dir, proxy=self.proxy)
-                        state = ChapterNotes(self.job, self.outline, client, contexts)
+                        state = ChapterNotes(self.job, self.outline, client, contexts, self.order)
                     position = next(i for i, ch in enumerate(self.outline["chapters"])
                                     if ch["start"] == base["start"])
                     while position < len(self.outline["chapters"]):
@@ -275,25 +280,26 @@ class ChapterPipeline:
 
         assert_extraction_complete(self.job, full)
         if failed:
-            return notes.export_handoff(self.job, full, self.outline, contexts=contexts)
+            return notes.export_handoff(self.job, full, self.outline, contexts=contexts, order=self.order)
         if evidence != full:
             raise ValueError("Published evidence differs from the ready chapters")
         notes.require_content(full)
         if [ch["id"] for ch in state.result["chapters"]] != [ch["id"] for ch in self.outline["chapters"]]:
             raise ValueError("Validated notes do not cover the complete outline")
-        resolutions = self.job / "review-resolutions.json"
+        resolutions = self.workspace / "review-resolutions.json"
         result = notes.validate_notes(state.result, full, read_json(resolutions) if resolutions.exists()
                                       else {}, finalized=True)
-        return notes.publish_notes(self.job, self.outline, result)
+        return notes.publish_notes(self.job, self.outline, result, self.order)
 
 
 class ChapterNotes:
     """The notes thread owns drafts, unresolved sources and ordered figure decisions."""
 
-    def __init__(self, job, outline, client, contexts):
+    def __init__(self, job, outline, client, contexts, order=NoteOrder.CHRONOLOGICAL):
         self.job, self.client = job, client
-        self.root = job / "checkpoints" / "chapter-pipeline"
-        self.drafts = notes.ChapterDrafts(job, outline, client, {}, contexts)
+        self.workspace = order.workspace(job)
+        self.root = self.workspace / "checkpoints" / "chapter-pipeline"
+        self.drafts = notes.ChapterDrafts(job, outline, client, {}, contexts, order)
         self.parts, self.pending, self.matches = [], {}, {}
         self.result = None
         self.signature = fingerprint((_policy(), client.model, DEFAULT_REASONING_EFFORT))
@@ -328,13 +334,13 @@ class ChapterNotes:
         self.signature = digest
         write_json(self.root / "notes-state.json", {"chapter": chapter["id"],
                                                    "fingerprint": self.signature, "plan": binding})
-        write_json(self.job / "handoff" / "figure-reconciliation" / "replacements.json",
+        write_json(self.workspace / "handoff" / "figure-reconciliation" / "replacements.json",
                    self.matches.get("replacements", {}))
         return True
 
     def _verify(self, draft, evidence, previous):
         identifier = draft["chapters"][0]["id"]
-        handoff = self.job / "handoff"
+        handoff = self.workspace / "handoff"
         folder = handoff / "verification" / identifier
         prior, pending, matches = self.parts, self.pending, self.matches
         for attempt in range(2):
@@ -369,5 +375,6 @@ class ChapterNotes:
             if (chapter != before.get(chapter["id"]) and
                     illustration_index(notes.chapter_context(evidence, chapter))):
                 validate_chapter_latex(dict(self.result, chapters=[chapter]), evidence,
-                                       folder / "latex-check" / chapter["id"], asset_job=self.job)
+                                       folder / "latex-check" / chapter["id"], asset_job=self.job,
+                                       order=self.drafts.order)
         return retry

@@ -121,19 +121,19 @@ def test_visual_content_invalidates_notes_cache_but_diagnostics_do_not(tmp_path)
     data = evidence()
     prepare(tmp_path, data)
     client = Client()
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     checkpoint = tmp_path / "checkpoints/notes/ch001.json"
     before = checkpoint.read_bytes()
     write_json(tmp_path / "extraction-diagnostics.json", {"raw": "changed private diagnostic"})
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == 1
     assert checkpoint.read_bytes() == before
     data["visuals"][0]["formulas"] = ["y=x^3"]
     write_json(tmp_path / "evidence.json", data)
-    notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
     assert len(client.calls) == 2
     assert checkpoint.read_bytes() != before
-    assert read_json(tmp_path / "notes/project.json")["evidence_fingerprint"] == fingerprint(data)
+    assert read_json(tmp_path / "notes/chronological/project.json")["evidence_fingerprint"] == fingerprint(data)
 
 
 @pytest.mark.parametrize("frames", [[], [visual(text="", formulas=[], diagrams=[])],
@@ -177,10 +177,10 @@ def test_video_diagram_remains_editable_and_render_preserves_its_source(tmp_path
         "relationships": ["Стрелка от входа к выходу"]}])])
     prepare(tmp_path, data)
     notes.generate_notes(tmp_path, tmp_path / "auth", client=Client(diagram=True))
-    source = tmp_path / "notes/figures/diagram-ch001_b1.tex"
+    source = tmp_path / "notes/chronological/figures/diagram-ch001_b1.tex"
     assert source.exists()
     assert r"\draw[->] (a)--(b)" in source.read_text()
-    assert "figures/diagram-ch001_b1.tex" in read_json(tmp_path / "notes/project.json")["tex_files"]
+    assert "figures/diagram-ch001_b1.tex" in read_json(tmp_path / "notes/chronological/project.json")["tex_files"]
     corrected = source.read_text().replace("Выход", "Результат")
     source.write_text(corrected)
 
@@ -192,6 +192,6 @@ def test_video_diagram_remains_editable_and_render_preserves_its_source(tmp_path
     monkeypatch.setattr(rendering.subprocess, "run", compile_pdf)
     monkeypatch.setattr(rendering, "_qa", lambda pdf: 1)
     monkeypatch.setattr("shad_helper.pdf_sources.write_source_map", lambda *args: None)
-    assert rendering.render(tmp_path) == tmp_path / "notes" / f"{tmp_path.name}.pdf"
+    assert rendering.render(tmp_path) == tmp_path / "notes/chronological" / f"{tmp_path.name}.pdf"
     assert source.read_text() == corrected
     assert not list((tmp_path / "notes").rglob("*.png"))

@@ -23,7 +23,7 @@ from shad_helper.chapter_progress import (
 from shad_helper.jobs import read_json, sha256_file, write_json
 from shad_helper.openai_client import ResponseError
 from shad_helper.openai_usage import command_usage, track_request
-from shad_helper.run_diagnostics import timed_step
+from shad_helper.run_diagnostics import chapter_overlap_seconds, timed_step
 
 
 class NotesClient:
@@ -81,15 +81,16 @@ def lecture(tmp_path, monkeypatch):
     monkeypatch.setattr(extraction, "select_frames", selection)
     client = NotesClient()
     monkeypatch.setattr(chapter_pipeline, "PlanClient", lambda *args, **kwargs: client)
+    monkeypatch.setattr("shad_helper.openai_client.PlanClient", lambda *args, **kwargs: client)
     monkeypatch.setattr("shad_helper.illustration_verification.refine_crop",
                         lambda *args: ("", False, "", False))
     monkeypatch.setattr(chapter_pipeline, "validate_chapter_latex", lambda *args, **kwargs: None)
     rendered = []
     def render(job, **kwargs):
         assert read_json(job / "extraction-status.json")["state"] == "complete"
-        assert (job / "notes/main.tex").is_file()
+        assert (job / "notes/chronological/main.tex").is_file()
         rendered.append(job)
-        return job / "notes/main.pdf"
+        return job / "notes/chronological/main.pdf"
 
     def anki(job, *args, **kwargs):
         assert rendered[-1] == job
@@ -140,7 +141,7 @@ def test_vision_finishes_while_first_notes_job_is_blocked(lecture, monkeypatch, 
             vision_finished.set()
     simulate_vision(monkeypatch, after, illustration=True)
     with command_usage("test") as usage:
-        assert pipeline.run_pipeline([media], out, out, vision_mode=mode)
+        assert pipeline.run_pipeline([media], out, out, order="chronological", vision_mode=mode)
         assert usage.plan_requests == 3
     assert rendered == [job]
     assert len({thread for thread, _, _ in client.calls} | {get_ident()}) == 2
@@ -155,7 +156,7 @@ def test_vision_finishes_while_first_notes_job_is_blocked(lecture, monkeypatch, 
         assert len(context["glossary"]) == index
     assert [v["id"] for v in client.calls[0][1]["visuals"]] == ["f0","f1","f2"]
     assert client.calls[0][1]["required_illustration_ids"] == ["f1_ill01"]
-    assert (job / "notes/figures/illustration-f1_ill01.png").is_file()
+    assert (job / "notes/chronological/figures/illustration-f1_ill01.png").is_file()
     assert read_json(job / "checkpoints/chapter-pipeline/notes-state.json")["chapter"] == "ch003"
     report = read_json(job / "run-diagnostics.json")
     assert [s["name"] for s in report["steps"]] == ["extract", "notes"]
@@ -169,7 +170,8 @@ def test_vision_finishes_while_first_notes_job_is_blocked(lecture, monkeypatch, 
     # Compare the actual prompts, attachment hashes and final content with standalone notes.
     parallel = read_json(job / "notes.json")
     standalone = NotesClient()
-    assert notes.generate_notes(job, out, client=standalone, rebuild=True).is_file()
+    assert notes.generate_notes(job, out,
+                                order="chronological", client=standalone, rebuild=True).is_file()
     assert [call[1:] for call in standalone.calls] == [call[1:] for call in client.calls]
     assert read_json(job / "notes.json") == parallel
 
@@ -187,7 +189,7 @@ def test_failed_child_stops_only_notes_and_resumes_from_that_child(lecture, monk
     client.before = fail
     finished = []
     simulate_vision(monkeypatch, finished.append)
-    assert not pipeline.run_pipeline([media], out, out)
+    assert not pipeline.run_pipeline([media], out, out, order="chronological")
     assert not rendered and finished[-1] == "f5"
     assert read_json(job / "extraction-status.json")["state"] == "complete"
     leaves = [ch["id"] for ch in read_json(job / "outline.json")["chapters"]]
@@ -197,18 +199,18 @@ def test_failed_child_stops_only_notes_and_resumes_from_that_child(lecture, monk
     assert read_json(job / "handoff/outline.json")["chapters"][-1]["id"] == "ch003"
     client.before = lambda _: None
     client.calls.clear()
-    assert pipeline.run_pipeline([media], out, out)
+    assert pipeline.run_pipeline([media], out, out, order="chronological")
     assert [p[1]["chapter"]["id"] for p in client.calls] == leaves[2:]
     assert len(read_json(job / "checkpoints/chapter-pipeline/plan.json")["base"]["chapters"]) == 3
     client.calls.clear()
     monkeypatch.setattr(chapter_pipeline.ChapterNotes, "_verify", Mock(side_effect=AssertionError))
-    assert pipeline.run_pipeline([media], out, out)
+    assert pipeline.run_pipeline([media], out, out, order="chronological")
     assert not client.calls
 
 
 def test_fatal_vision_wakes_consumer_and_does_not_render_stale_pdf(lecture, monkeypatch):
     media, out, job, client, rendered = lecture
-    old = job / "notes/main.pdf"
+    old = job / "notes/chronological/main.pdf"
     old.parent.mkdir(parents=True)
     old.write_bytes(b"old")
     write_json(job / "extraction-config.json", {"schema_version": 5, "pipeline": "audio_video",
@@ -434,7 +436,8 @@ def test_persistent_vision_subprocess_streams_existing_checkpoints(tmp_path, mon
     assert not any("%|" in line or "it/s]" in line for line in logs)
 
 
-def test_completed_chapters_publish_renderable_pdf(lecture, monkeypatch):
+@pytest.mark.parametrize("order", ["both", "logical"])
+def test_completed_chapters_publish_renderable_pdf(lecture, monkeypatch, order):
     import shutil
 
     if not shutil.which("latexmk"):
@@ -443,13 +446,19 @@ def test_completed_chapters_publish_renderable_pdf(lecture, monkeypatch):
     simulate_vision(monkeypatch, illustration=True)
     monkeypatch.setattr(pipeline, "render", rendering.render)
     def anki(job, state, *, pdf, **kwargs):
-        assert pdf == job / "notes" / f"{media.stem}.pdf"
+        expected = (job / "notes/logical" / f"{media.stem}-logical.pdf" if order == "logical"
+                    else job / "notes/chronological" / f"{media.stem}.pdf")
+        assert pdf == expected
         assert pdf.read_bytes().startswith(b"%PDF")
         write_json(job / "anki/report.json", {"end_position": 1})
         return job / "anki" / f"{media.stem}.apkg"
     monkeypatch.setattr(pipeline, "generate_anki", anki)
-    assert pipeline.run_pipeline([media], out, out)
-    assert (job / "notes" / f"{media.stem}.pdf").is_file()
+    assert pipeline.run_pipeline([media], out, out, order=order)
+    assert (job / "notes/chronological" / f"{media.stem}.pdf").is_file() == (order == "both")
+    assert (job / "notes/logical/main.tex").is_file()
+    assert (job / "notes/logical" / f"{media.stem}-logical.pdf").is_file()
+    report = read_json(job / "run-diagnostics.json")
+    assert report["chapter_worker_overlap_seconds"] == chapter_overlap_seconds(report)
 
 
 def test_manual_failure_is_reported_while_qwen_continues_and_next_file_runs(lecture, monkeypatch):
@@ -475,7 +484,7 @@ def test_manual_failure_is_reported_while_qwen_continues_and_next_file_runs(lect
         if context["lecture_title"] == media.stem:
             raise OSError("notes offline")
     client.before = before
-    assert not pipeline.run_pipeline([media, next_media], out, out)
+    assert not pipeline.run_pipeline([media, next_media], out, out, order="chronological")
     assert visited == ["f0","f1","f2","f3","f4","f5"] * 2
     assert read_json(first / "handoff/status.json")["chapter"] == "ch001"
     assert read_json(first / "extraction-status.json")["state"] == "complete"
@@ -497,7 +506,7 @@ def test_native_repair_catalog_extends_beyond_ready_qwen_frames(lecture, monkeyp
         if key == "f2":
             assert repaired.wait(5)
     simulate_vision(monkeypatch, after, illustration=True)
-    assert pipeline.run_pipeline([media], out, out) and repaired.is_set()
+    assert pipeline.run_pipeline([media], out, out, order="chronological") and repaired.is_set()
 
 
 def test_preflight_split_runs_in_order_and_rebuild_resets_base_once(lecture, monkeypatch):
@@ -511,8 +520,8 @@ def test_preflight_split_runs_in_order_and_rebuild_resets_base_once(lecture, mon
     reset = Mock(wraps=notes.reset_notes)
     monkeypatch.setattr(notes, "reset_notes", reset)
     simulate_vision(monkeypatch)
-    assert pipeline.run_pipeline([media], out, out, rebuild=True)
-    reset.assert_called_once_with(job)
+    assert pipeline.run_pipeline([media], out, out, order="chronological", rebuild=True)
+    reset.assert_called_once_with(job, "chronological")
     ids = [chapter["id"] for chapter in read_json(job / "outline.json")["chapters"]]
     assert len(ids) == 4 and [p[1]["chapter"]["id"] for p in client.calls] == ids
     assert client.calls[1][1]["glossary"][0]["term"] == ids[0]
@@ -532,11 +541,11 @@ def test_changed_verdict_rechecks_the_chapter_without_redrafting(lecture, monkey
         read_json(verdict)
         return verify(self, draft, evidence, previous)
     monkeypatch.setattr(chapter_pipeline.ChapterNotes, "_verify", verify_with_verdict)
-    assert pipeline.run_pipeline([media], out, out)
+    assert pipeline.run_pipeline([media], out, out, order="chronological")
     assert len(calls) == len(client.calls) == 3
     calls.clear()
-    assert pipeline.run_pipeline([media], out, out)
+    assert pipeline.run_pipeline([media], out, out, order="chronological")
     assert calls == []
     write_json(verdict, {"decision": "corrected"})
-    assert pipeline.run_pipeline([media], out, out)
+    assert pipeline.run_pipeline([media], out, out, order="chronological")
     assert calls == ["ch001", "ch002", "ch003"] and len(client.calls) == 3
