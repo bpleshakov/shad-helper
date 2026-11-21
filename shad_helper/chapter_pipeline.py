@@ -1,9 +1,9 @@
-"""Release ready video evidence to a single chronological notes consumer."""
+"""Release ready video chapters to one notes worker for the selected editions."""
 
 from bisect import bisect_left
 from contextvars import copy_context
 from copy import deepcopy
-from itertools import accumulate
+from itertools import accumulate, chain
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Thread
@@ -92,7 +92,8 @@ class ChapterPipeline:
         self.job, self.state_dir = Path(job).resolve(), state_dir
         self.proxy, self.rebuild = proxy, rebuild
         self.selection = order
-        self.order = note_orders(order)[0]
+        self.orders = note_orders(order)
+        self.order = self.orders[0]
         self.workspace = self.order.workspace(self.job)
         self.root = self.workspace / "checkpoints" / "chapter-pipeline"
         self.handoff = self.workspace / "handoff"
@@ -102,6 +103,7 @@ class ChapterPipeline:
         self.context = copy_context()
         self.worker = None
         self.result = self.error = None
+        self.completed = set()
 
     def __enter__(self):
         return self
@@ -113,9 +115,14 @@ class ChapterPipeline:
         path = self.root / "plan.json"
         base = _base_outline(saved, read_json(path)["base"] if path.exists() else None)
         self.outline = deepcopy(saved)
-        write_json(self.workspace / "outline.json", saved)
-        notes.clear_handoff(self.handoff)
-        notes.prepare_handoff(self.job, self.outline, self.order)
+        self.outlines = {self.order: self.outline}
+        for edition in self.orders[1:]:
+            self.outlines[edition] = notes.load_outline(self.job, evidence, edition)
+        for edition, outline in self.outlines.items():
+            workspace = edition.workspace(self.job)
+            write_json(workspace / "outline.json", outline)
+            notes.clear_handoff(workspace / "handoff")
+            notes.prepare_handoff(self.job, outline, edition)
         self.transcript = evidence
         self.frames = [{"id": item["id"], "timestamp": item["timestamp"],
                         "sha256": sha256_file(Path(item["image"]))} for item in request["items"]]
@@ -137,7 +144,8 @@ class ChapterPipeline:
         self.visuals = []
         self.next_ready = 0
         self.notes_info = {"mode": "automatic", "status": "running", "rebuild": self.rebuild}
-        write_json(self.handoff / "run.json", self.notes_info)
+        for edition in self.orders:
+            write_json(edition.workspace(self.job) / "handoff/run.json", self.notes_info)
         self.progress.start()
         self.progress.update("Notes", self.label(0), "waiting for vision")
         self.worker = Thread(target=self.context.run, args=(self._consume,), name="chapter-notes")
@@ -203,7 +211,7 @@ class ChapterPipeline:
         try:
             with timed_step("notes") as timing:
                 self.result = self._run_notes()
-                if self.result == self.handoff:
+                if self.result.name == "handoff":
                     timing["status"] = "handoff"
                     self.notes_info["status"] = "handoff"
                 else:
@@ -214,16 +222,35 @@ class ChapterPipeline:
             self.error = error
             self.notes_info["status"] = "failed"
         finally:
-            write_json(self.handoff / "run.json", self.notes_info)
+            for edition in self.orders:
+                info = dict(self.notes_info)
+                if edition in self.completed:
+                    info["status"] = "completed"
+                write_json(edition.workspace(self.job) / "handoff/run.json", info)
 
-    def _run_notes(self):
+    def _saved_sibling(self, evidence):
+        if len(self.orders) == 1 and (self.job / "evidence.json").is_file():
+            sibling = next(other for other in NoteOrder if other != self.order)
+            if (sibling.workspace(self.job) / "notes.json").is_file():
+                saved = read_json(self.job / "evidence.json")
+                if dict(saved, visuals=[]) == evidence and len(saved["visuals"]) == len(self.frames):
+                    canonical = notes.published_figures(self.job, saved, sibling)
+                    if canonical is not None:
+                        assets = self.job / "illustrations/manifest.json"
+                        manifest = read_json(assets) if assets.is_file() else {"version": 1, "assets": {}}
+                        return saved, canonical, manifest
+        return None, None, None
+
+    def _run_notes(self, replay=()):
         evidence = dict(self.transcript, schema_version=VIDEO_EVIDENCE_VERSION, visuals=[])
         manifest = {"version": 1, "assets": {}}
+        saved, canonical, saved_assets = self._saved_sibling(evidence) if not replay else (None, None, None)
         contexts = {}
         state = None
+        logical = None
         failed = None
         count = 0
-        while (path := self.ready.get()) is not None:
+        for path in chain(replay, iter(self.ready.get, None)):
             if self.cancel.is_set():
                 raise ChapterCancelled
             record = read_json(path)
@@ -234,16 +261,37 @@ class ChapterPipeline:
             count += 1
             if failed:
                 continue
+            seen = len(evidence["visuals"])
+            if saved is not None and record["visuals"] != saved["visuals"][seen:seen + len(record["visuals"])]:
+                # Extraction changed. Replay the consumed ready chapters against the
+                # new evidence before continuing with the remaining live queue.
+                notes.clear_handoff(self.handoff)
+                notes.prepare_handoff(self.job, self.outline, self.order)
+                return self._run_notes([self.root / "ready" / (e["chapter"]["id"] + ".json")
+                                        for e in self.plan[:count]])
             evidence["visuals"].extend(record["visuals"])
             manifest["assets"].update(record["assets"])
             base = self.plan[index]["chapter"]
             label = self.label(index)
             chapter = base
             try:
+                if saved is not None:
+                    if state is None:
+                        client = PlanClient(self.state_dir, proxy=self.proxy)
+                        state = notes.SharedEditionDrafts(self.job, deepcopy(self.outline), client, self.order)
+                    with (chapter_assets(self.job, saved_assets, self.frames),
+                          notes_display(self.progress, label, self.cancel), timed_step("chapter/" + base["id"])):
+                        state.advance(saved, canonical, base["end"])
+                    if index + 1 < len(self.plan):
+                        self.progress.update("Notes", self.label(index + 1), "waiting for vision")
+                    continue
                 with chapter_assets(self.job, manifest, self.frames):
                     if state is None:
                         client = PlanClient(self.state_dir, proxy=self.proxy)
                         state = ChapterNotes(self.job, self.outline, client, contexts, self.order)
+                        if len(self.orders) > 1:
+                            logical = notes.SharedEditionDrafts(self.job, self.outlines[NoteOrder.LOGICAL],
+                                                                client, NoteOrder.LOGICAL)
                     position = next(i for i, ch in enumerate(self.outline["chapters"])
                                     if ch["start"] == base["start"])
                     while position < len(self.outline["chapters"]):
@@ -260,6 +308,11 @@ class ChapterPipeline:
                             with timed_step("chapter/" + chapter["id"]):
                                 if not state.process(evidence, chapter, self.binding):
                                     continue
+                                if logical is not None:
+                                    seen = len(evidence["visuals"])
+                                    next_frame = (self.frames[seen]["timestamp"] if seen < len(self.frames)
+                                                  else float("inf"))
+                                    logical.advance(evidence, state.result, chapter["end"], next_frame)
                             notes_phase("complete")
                         position += 1
                 if index + 1 < len(self.plan):
@@ -280,16 +333,29 @@ class ChapterPipeline:
 
         assert_extraction_complete(self.job, full)
         if failed:
-            return notes.export_handoff(self.job, full, self.outline, contexts=contexts, order=self.order)
+            shared = notes.SharedFigures(canonical, full) if saved == full else None
+            return notes.export_handoff(self.job, full, self.outline, contexts=contexts, order=self.order, shared=shared)
         if evidence != full:
             raise ValueError("Published evidence differs from the ready chapters")
         notes.require_content(full)
+        if saved is not None:
+            result = state.publish(full, canonical)
+            if result.name != "handoff":
+                self.completed.add(self.order)
+            return result
         if [ch["id"] for ch in state.result["chapters"]] != [ch["id"] for ch in self.outline["chapters"]]:
             raise ValueError("Validated notes do not cover the complete outline")
         resolutions = self.workspace / "review-resolutions.json"
         result = notes.validate_notes(state.result, full, read_json(resolutions) if resolutions.exists()
                                       else {}, finalized=True)
-        return notes.publish_notes(self.job, self.outline, result, self.order)
+        primary = notes.publish_notes(self.job, self.outline, result, self.order)
+        self.completed.add(self.order)
+        if logical is not None:
+            secondary = logical.publish(full, result)
+            if secondary.name == "handoff":
+                return secondary
+            self.completed.add(logical.order)
+        return primary
 
 
 class ChapterNotes:

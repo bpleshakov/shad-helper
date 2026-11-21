@@ -9,6 +9,8 @@ from shad_helper import anki_figures, notes, rendering
 from shad_helper.illustration_generation import DRAWING_CHECK, resolve_generated_image
 from shad_helper.illustrations import materialize_illustrations
 from shad_helper.jobs import read_json, sha256_file, write_json
+from shad_helper.schemas import LectureNotes
+from shad_helper.shared_figures import SharedFigures
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +59,45 @@ def chapter_reply(context, *, drawn=False, reuse=False):
              "illustration_coverage": coverage}], "issues": [], "glossary": []}
 
 
+def test_logical_links_follow_a_later_replacement_and_recovered_observation(tmp_path):
+    evidence = prepare(tmp_path, times=(10, 12, 950), duration=1200)
+    first, second = notes.default_outline(evidence)["chapters"]
+
+    def figure(identifier, source):
+        return {"id": identifier, "kind": "screenshot", "content": "Схема", "caption": "Схема",
+                "illustration_id": source, "evidence_ids": [source]}
+
+    def document(*chapters):
+        return LectureNotes.model_validate({"title": "Лекция", "chapters": chapters}).model_dump()
+
+    old, covered, later = ("f0_ill01", "f1_ill01", "f2_ill01")
+    saved = document({**first, "blocks": [figure("old_fig", old)], "illustration_coverage": [
+        {"illustration_id": old, "block_id": "old_fig"},
+        {"illustration_id": covered, "exclusion_reason": "unresolved"}]})
+    complete = document({**first, "blocks": [], "illustration_coverage": [
+        {"illustration_id": i, "block_id": "new_fig"} for i in (old, covered)]},
+        {**second, "blocks": [figure("new_fig", later)], "illustration_coverage": [
+            {"illustration_id": later, "block_id": "new_fig"}]})
+    before, after = SharedFigures(saved, evidence), SharedFigures(complete, evidence)
+    contexts = {}
+    for chapter, shared in ((first, before), (second, after)):
+        context = notes.chapter_context(evidence, chapter)
+        shared.prepare_context(context)
+        contexts[chapter["id"]] = context
+    assert contexts[first["id"]]["pending_illustrations"].keys() == {covered}
+    prose = {"id": "logical_text", "kind": "text", "content": "Два вида схемы.",
+             "topic": "Разбор", "evidence_ids": [old], "figure_refs": ["old_fig", covered]}
+    other = dict(prose, id="other", content="Следующее утверждение.", figure_refs=[])
+    logical = document({**first, "blocks": [prose, other]}, {**second, "blocks": []})
+    result = notes.validate_notes(after.apply(logical, contexts, evidence), evidence, finalized=True)
+    assert result["chapters"][0]["blocks"][0]["figure_refs"] == ["new_fig"]
+    assert [c["illustration_coverage"] for c in result["chapters"]] == [
+        c["illustration_coverage"] for c in complete["chapters"]]
+    project = rendering.write_project(tmp_path, result, order="logical").parent
+    assert [b["id"] for b in read_json(project / "project.json")["source_blocks"]] == [
+        "logical_text", "new_fig", "other"]
+
+
 class Client:
     model = "fake"
 
@@ -77,6 +118,31 @@ class Client:
         context = json.loads(text)
         self.calls.append((context, [(label, path.read_bytes()) for label, path in images or []]))
         return chapter_reply(context, drawn=self.drawn, reuse=self.reuse)
+
+
+def test_single_logical_edition_reuses_published_figures_across_different_splits(tmp_path, monkeypatch):
+    evidence = prepare(tmp_path, times=(850, 900), duration=900)
+    evidence["segments"] = [{"id": "intro", "start": 5, "end": 10, "text": "Обозначения."}]
+    write_json(tmp_path / "evidence.json", evidence)
+    outline = notes.default_outline(evidence)
+    draft = chapter_reply(notes.chapter_context(evidence, outline["chapters"][0]))
+    draft["chapters"][0]["blocks"][0]["evidence_ids"].append("intro")
+    canonical = notes.validate_notes(draft, evidence, finalized=True)
+    notes.publish_notes(tmp_path, outline, canonical)
+    write_json(tmp_path / "logical/outline.json", notes.default_outline(evidence, chunk_seconds=450))
+    monkeypatch.setattr("shad_helper.illustration_verification.finalize_illustrations",
+                        lambda *a, **kw: pytest.fail("duplicate verification"))
+    monkeypatch.setattr("shad_helper.illustration_verification.reconcile_illustrations",
+                        lambda *a, **kw: pytest.fail("duplicate reconciliation"))
+    client = Client()
+    assert notes.generate_notes(tmp_path, tmp_path, order="logical", client=client).is_file()
+    assert all("shared_figures" in context for context, _ in client.calls)
+    result = read_json(tmp_path / "logical/notes.json")
+    first, second = result["chapters"]
+    assert not first["blocks"]
+    assert [b["id"] for b in second["blocks"]] == [b["id"] for b in canonical["chapters"][0]["blocks"]]
+    assert second["blocks"][0]["evidence_ids"] == ["f0_ill01"]
+    assert second["illustration_coverage"] == canonical["chapters"][0]["illustration_coverage"]
 
 
 def test_printed_illustrations_reach_notes_and_portable_assets(tmp_path):
@@ -118,6 +184,14 @@ def test_generated_drawing_uses_its_views_and_speech_and_reaches_pdf_and_anki(tm
             if instructions == DRAWING_CHECK:
                 assert images[-1][0] == "GENERATED" and images[-1][1].read_bytes() == output.getvalue()
                 assert evidence["segments"][2]["text"] in text
+            if "chapters" in schema["properties"] and "shared_figures" in json.loads(text):
+                context = json.loads(text)
+                reply = chapter_reply(context)
+                drawing = next(b for b in context["shared_figures"] if b["kind"] == "illustration")
+                reply["chapters"][0]["blocks"] = [{"id": "logical_explanation", "kind": "text",
+                    "content": "Переход между состояниями.", "evidence_ids": ["next"],
+                    "figure_refs": [drawing["id"]]}]
+                return reply
             if instructions not in (notes.INSTRUCTIONS, notes.LOGICAL_INSTRUCTIONS):
                 if "SOURCE_01" in schema["properties"]:
                     return {key: {"verdict": "pass", "reason": "Тот же рисунок."}
@@ -272,7 +346,7 @@ def test_rejected_drawing_is_corrected_using_feedback_and_checked_again(
     label, rejected_image = repair[2][-1]
     assert label == "REJECTED" and rejected_image.read_bytes() == original[2][0][1].read_bytes()
     assert repair[0] != original[0] and "verifier_feedback" in repair[0]
-    verification = tmp_path / "handoff/verification"
+    verification = tmp_path / "handoff/verification/ch001"
     attempts = 2 if interrupt_recheck else 1
     assert read_json(verification / "status.json") == {"attempts": attempts, "retry_needed": False}
     archive = verification / f"attempt-{attempts:02d}/illustration-verification" / block["id"]
@@ -437,8 +511,9 @@ def test_false_candidates_are_explicitly_excluded_without_losing_real_figure(tmp
         def complete(self, instructions, text, schema=None, *, images=None):
             reply = super().complete(instructions, text, schema, images=images)
             chapter = reply["chapters"][0]
-            chapter["blocks"].pop(0)
-            chapter["illustration_coverage"][0].update(block_id="", exclusion_reason=reason)
+            if chapter["illustration_coverage"]:
+                chapter["blocks"].pop(0)
+                chapter["illustration_coverage"][0].update(block_id="", exclusion_reason=reason)
             return reply
 
     client = FilteringClient()
@@ -447,6 +522,7 @@ def test_false_candidates_are_explicitly_excluded_without_losing_real_figure(tmp
     assert [block["illustration_id"] for block in chapter["blocks"]] == ["f1_ill01"]
     assert chapter["illustration_coverage"][0] == {
         "illustration_id": "f0_ill01", "block_id": "", "exclusion_reason": reason}
+    assert read_json(tmp_path / "logical/notes.json")["chapters"][0]["illustration_coverage"] == chapter["illustration_coverage"]
     assert read_json(tmp_path / "notes/chronological/project.json")["image_files"] == ["figures/illustration-f1_ill01.png"]
     assert read_json(tmp_path / "review.json")["ready"]
     assert client.verifications == 0
@@ -480,7 +556,7 @@ def test_repeated_observation_can_reuse_previous_chapter_figure(tmp_path):
     chapters = read_json(tmp_path / "notes.json")["chapters"]
     assert len(chapters[0]["blocks"]) == 1 and chapters[1]["blocks"] == []
     assert chapters[1]["illustration_coverage"][0]["block_id"] == chapters[0]["blocks"][0]["id"]
-    assert client.calls[1][0]["prior_illustrations"][0]["block_id"] == chapters[0]["blocks"][0]["id"]
+    assert client.calls[2][0]["prior_illustrations"][0]["block_id"] == chapters[0]["blocks"][0]["id"]
     cached = Client(reuse=True)
     notes.generate_notes(tmp_path, tmp_path / "auth", client=cached)
     assert cached.calls == []
@@ -504,7 +580,7 @@ def test_identical_figure_recurring_after_another_frame_reuses_prior_block(tmp_p
     notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
     chapters = read_json(tmp_path / "notes.json")["chapters"]
     assert chapters[1]["blocks"] == []
-    assert client.calls[1][0]["prior_illustrations"][0]["source"]["id"] == "f0_ill01"
+    assert client.calls[2][0]["prior_illustrations"][0]["source"]["id"] == "f0_ill01"
 
 
 def test_changed_crop_can_reuse_distant_figure_without_reattaching_prior_catalog(tmp_path):
@@ -519,7 +595,7 @@ def test_changed_crop_can_reuse_distant_figure_without_reattaching_prior_catalog
     chapters = read_json(tmp_path / "notes.json")["chapters"]
     assert chapters[1]["blocks"] == []
     assert chapters[1]["illustration_coverage"][0]["block_id"] == chapters[0]["blocks"][0]["id"]
-    context, images = client.calls[1]
+    context, images = client.calls[2]
     assert context["prior_illustrations"][0]["source"]["id"] == "f0_ill01"
     assert [label for label, _ in images] == ["f1_ill01"]
     assert client.verifications == 1
@@ -608,11 +684,17 @@ def test_automatic_finalization_can_reuse_a_complete_figure_from_a_later_chapter
             reply = super().complete(instructions, text, schema, images=images)
             if "chapters" in reply:
                 chapter = reply["chapters"][0]
-                figure = chapter["blocks"][0]
+                context = json.loads(text)
+                if "shared_figures" in context:
+                    pending = context["pending_illustrations"]
+                    source = next(iter(pending)) if pending else context["shared_figures"][0]["illustration_id"]
+                    ref = source if pending else context["shared_figures"][0]["id"]
+                else:
+                    figure = chapter["blocks"][0]
+                    source, ref = figure["illustration_id"], figure["id"]
                 chapter["blocks"].append({"id": chapter["id"] + "_explanation", "kind": "text",
                                            "content": "Связи показаны на рисунке.",
-                                           "evidence_ids": [figure["illustration_id"]],
-                                           "figure_refs": [figure["id"]]})
+                                           "evidence_ids": [source], "figure_refs": [ref]})
             return reply
 
     notes.generate_notes(tmp_path, tmp_path / "auth", client=Referenced())
@@ -622,6 +704,8 @@ def test_automatic_finalization_can_reuse_a_complete_figure_from_a_later_chapter
     assert all(not block.get("illustration_id") for block in first["blocks"])
     assert first["illustration_coverage"][0]["block_id"] == target
     assert first["blocks"][0]["figure_refs"] == [target]
+    logical_first = read_json(tmp_path / "logical/notes.json")["chapters"][0]
+    assert logical_first["blocks"][0]["figure_refs"] == [target]
     assert all(block["kind"] != "uncertain" for chapter in result["chapters"]
                for block in chapter["blocks"])
 

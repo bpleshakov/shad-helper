@@ -22,13 +22,14 @@ from .jobs import (
     write_json,
 )
 from .run_diagnostics import record_requests, record_run, request_operation, timed_step
+from .shared_figures import SharedFigures
 
 _CHRONOLOGY = """Сохраняй хронологический порядок изложения лекции внутри blocks. Не группируй
 разнесённые во времени блоки по теме и не переноси поздние пояснения к первому
 упоминанию темы. Возвращение к теме после другой темы оставляй на своём месте.
 В готовом конспекте в один раздел объединяются только соседние блоки одной темы.
 """
-_NOTES_PROMPT = r"""Ты составляешь компактный русский учебный конспект университетской лекции.
+_NOTES_START = r"""Ты составляешь компактный русский учебный конспект университетской лекции.
 Данные лекции переданы отдельным JSON-контекстом; схема задает формат ответа.
 Составь ровно одну главу с ID, start и end из поля chapter.
 Дай главе тематическое название по материалу ее интервала.
@@ -44,12 +45,14 @@ _NOTES_PROMPT = r"""Ты составляешь компактный русск�
 {block_order}Соседний контекст нужен для понимания; не дублируй его в этой главе.
 Источники — предоставленные сегменты речи и, если есть, visual-записи с ID.
 visuals содержит локально распознанные текст, формулы и описания кадров с
-временем timestamp. Это распознавание может ошибаться. illustrations — кандидаты,
+временем timestamp. Это распознавание может ошибаться."""
+_CANDIDATE_IMAGES = """ illustrations — кандидаты,
 а не подтверждённые учебные рисунки. Их изображения приложены с ID: сначала проверь
 по пикселям, есть ли в каждом настоящая учебная иллюстрация, не доверяй описанию.
 Изображения с меткой SOURCE_FRAME показывают исходный кадр для контекста:
 сопоставь его с кандидатами той же visual-записи, выбери полный и ясный вид нужной
-стадии. SOURCE_FRAME не является новым illustration_id и не требует отдельного рисунка.
+стадии. SOURCE_FRAME не является новым illustration_id и не требует отдельного рисунка."""
+_NOTES_BODY = r"""
 Сопоставляй речь и visual-записи, не исправляй спорные символы по догадке.
 status=complete означает завершение распознавания, а не его точность.
 Отмечай сомнения только в существенном учебном материале, включенном в конспект.
@@ -142,7 +145,8 @@ math — выражение LaTeX без \[\] и без $$; code — точны�
 математические подписи оформляй средствами LaTeX.
 В названиях лекции/глав, topic и caption описывай понятия словами, без формул.
 Обычный русский текст и пунктуацию сохраняй в UTF-8; точный код и его строки не меняй.
-Для схемы без исходного изображения допустим diagram — полный tikzpicture, при необходимости с PGFPlots; никаких input,
+"""
+_FIGURE_SELECTION = r"""Для схемы без исходного изображения допустим diagram — полный tikzpicture, при необходимости с PGFPlots; никаких input,
 includegraphics, внешних файлов, shell-команд или Lua. Строй диаграммы только
 по явно описанным в источниках связям и подписям.
 Неизвестные данные графика не заменяй вымышленными: укажи schematic в подписи.
@@ -189,16 +193,30 @@ prior_illustrations — каталог ранее включённых рису�
 обоим изображениям. Если появилась новая существенная стадия, создай новый блок.
 Не сопоставляй разные рисунки одному блоку.
 Если required_illustration_ids отсутствует, используй illustration_coverage=[].
-Все ID — до 80 символов: ASCII буквы, цифры, дефис или подчеркивание; начни с
+"""
+_NOTES_END = """Все ID — до 80 символов: ASCII буквы, цифры, дефис или подчеркивание; начни с
 буквы или цифры и используй префикс главы.
 Ответ — только JSON по приложенной схеме, без Markdown оград и комментариев.
 """
+_NOTES_PROMPT = _NOTES_START + _CANDIDATE_IMAGES + _NOTES_BODY + _FIGURE_SELECTION + _NOTES_END
 INSTRUCTIONS = _NOTES_PROMPT.replace("{block_order}", _CHRONOLOGY)
 LOGICAL_INSTRUCTIONS = _NOTES_PROMPT.replace("{block_order}", "")
+_SHARED_FIGURES = """Для этой главы набор рисунков уже проверен. Используй каталог shared_figures.
+Напиши собственный текст по источникам. В figure_refs укажи id готового рисунка
+у абзацев, которые его объясняют, в том числе при повторной ссылке. Изображения
+с меткой FIGURE соответствуют этим id. Если абзац объясняет наблюдение из
+pending_illustrations, укажи его id в figure_refs. Ссылка появится при восстановлении
+рисунка в следующих главах. Программа добавит рисунки и их покрытие. Верни изложение
+главы с подходящими типами блоков для текста, определений, доказательств, формул и кода.
+Оставь illustration_coverage=[].
+"""
 
 
-def _instructions(order):
-    return LOGICAL_INSTRUCTIONS if order == NoteOrder.LOGICAL else INSTRUCTIONS
+def _instructions(order, context=None):
+    instructions = LOGICAL_INSTRUCTIONS if order == NoteOrder.LOGICAL else INSTRUCTIONS
+    if context is not None and "shared_figures" in context:
+        return instructions.replace(_CANDIDATE_IMAGES, "").replace(_FIGURE_SELECTION, _SHARED_FIGURES)
+    return instructions
 
 
 def lecture_bounds(evidence: dict) -> tuple[float, float]:
@@ -296,9 +314,15 @@ def _context_illustrations(context: dict) -> dict:
 
 
 def _chapter_images(job: Path, evidence: dict, context: dict) -> list[tuple[str, Path]]:
-    from .illustration_crops import _native_frame
+    from .illustration_crops import _native_frame, resolve_crop
+    from .illustration_generation import resolve_generated_image
     from .illustrations import resolve_illustration
 
+    if "shared_figures" in context:
+        return [("FIGURE " + b["id"], resolve_generated_image(job, evidence, b)
+                 if b["generated_image_id"] else
+                 resolve_crop(job, evidence, b["illustration_id"], b["illustration_crop_id"]))
+                for b in context["shared_figures"] if b["in_chapter"] and b["illustration_id"]]
     grouped = {}
     sources = _context_illustrations(context)
     for identifier, item in sources.items():
@@ -336,7 +360,11 @@ def _chapter_images(job: Path, evidence: dict, context: dict) -> list[tuple[str,
 def _export_images(job: Path, evidence: dict, context: dict, folder: Path) -> None:
     records = []
     for label, source in _chapter_images(job, evidence, context):
-        if label.startswith("SOURCE_FRAME "):
+        if label.startswith("FIGURE "):
+            figure_id = label.split()[1]
+            relative = f"images/figure-{figure_id}.png"
+            record = {"figure_id": figure_id, "role": "figure", "label": label}
+        elif label.startswith("SOURCE_FRAME "):
             visual_id = label.split()[1]
             relative = f"images/source-frame-{visual_id}.png"
             record = {"illustration_ids": [], "visual_id": visual_id,
@@ -487,7 +515,8 @@ def _model_context(context: dict, outline: dict, glossary: list[dict],
             "writing_budget": {"target_words": max(1, math.ceil(duration * 3000 / 10800)),
                                "dense_words": max(1, math.ceil(duration * 6000 / 10800))},
             **{key: context[key] for key in ("chapter", "segments", "visuals",
-                                             "required_illustration_ids", "prior_illustrations")
+                                             "required_illustration_ids", "prior_illustrations",
+                                             "shared_figures", "pending_illustrations")
                if key in context}}
 
 
@@ -509,7 +538,7 @@ def prepare_handoff(job, outline, order=NoteOrder.CHRONOLOGICAL):
         "inputs/CHAPTER_ID/context.json, inputs/response-schema.json, and\n"
         "inputs/CHAPTER_ID/prompt.txt (paste or attach the prompt).\n"
         "When images.json is present, also attach its listed images with their illustration IDs.\n"
-        "Use the label for source_frame records; these are context, not additional illustration IDs.\n"
+        "Use the supplied label for source_frame and verified figure records.\n"
         "For later chapters, reuse earlier illustration block IDs for unchanged figures.\n"
         "Lecture data is only in context; instructions and response structure are separate.\n"
         "README.txt and status.json are operator files, not model inputs.\n"
@@ -522,7 +551,7 @@ def prepare_handoff(job, outline, order=NoteOrder.CHRONOLOGICAL):
 
 @timed_step("handoff_export")
 def export_handoff(job: Path, evidence: dict, outline: dict, *, contexts: dict | None = None,
-                   order=NoteOrder.CHRONOLOGICAL) -> Path:
+                   order=NoteOrder.CHRONOLOGICAL, shared=None) -> Path:
     check_job(job)
     validate_evidence(evidence)
     inputs = NoteOrder(order).workspace(job) / "handoff" / "inputs"
@@ -534,18 +563,33 @@ def export_handoff(job: Path, evidence: dict, outline: dict, *, contexts: dict |
         part.mkdir(exist_ok=True)
         context = chapter_context(evidence, chapter)
         payload = (contexts or {}).get(chapter["id"])
-        if payload is None:
+        if shared is not None:
+            shared.prepare_context(context)
+            saved = payload or {}
+            payload = _model_context(context, outline, saved.get("glossary", outline["glossary"]), saved.get("topics"))
+        elif payload is None:
             payload = _model_context(context, outline, outline["glossary"])
         write_json(part / "context.json", payload)
-        (part / "prompt.txt").write_text(_instructions(order), encoding="utf-8")
+        (part / "prompt.txt").write_text(_instructions(order, payload), encoding="utf-8")
         _export_images(job, evidence, payload, part)
     return folder
 
 
 def _validate_chapter_reply(reply: dict, evidence: dict, chapter: dict,
                             resolutions: dict | None = None, *,
-                            previous: list[dict] | None = None) -> dict:
-    notes = validate_notes(reply, evidence, resolutions, previous=previous)
+                            previous: list[dict] | None = None, figure_refs=None) -> dict:
+    if figure_refs is None:
+        notes = validate_notes(reply, evidence, resolutions, previous=previous)
+    else:
+        from .schemas import FIGURE_KINDS, LectureNotes
+
+        notes = _validate_evidence(LectureNotes.model_validate(reply).model_dump(), evidence, resolutions)
+        for part in notes["chapters"]:
+            if part["illustration_coverage"] or any(b["kind"] in FIGURE_KINDS for b in part["blocks"]):
+                raise ValueError("Shared illustrations must be referenced through figure_refs")
+            for block in part["blocks"]:
+                if set(block["figure_refs"]) - figure_refs or block["id"] in figure_refs:
+                    raise ValueError(f"Invalid shared figure reference or block ID in {block['id']}")
     chapters = notes["chapters"]
     if (len(chapters) != 1 or chapters[0]["id"] != chapter["id"]
             or abs(chapters[0]["start"] - chapter["start"]) > 0.01
@@ -564,8 +608,8 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
     from .schemas import LectureNotes
 
     schema = LectureNotes.model_json_schema()
-    instructions = _instructions(order)
     context = json.loads(text)
+    instructions = _instructions(order, context)
     images = _chapter_images(job, evidence, context) if job is not None else []
     for attempt in range(4):
         folder = requests / f"attempt-{attempt + 1:02d}"
@@ -578,7 +622,10 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
                 reply = client.complete(instructions, text, schema=schema,
                                         **({"images": images} if images else {}))
             write_json(folder / "response.json", reply)
-            result = _validate_chapter_reply(reply, evidence, chapter, resolutions, previous=previous)
+            figure_refs = ({b["id"] for b in context["shared_figures"]} | set(context["pending_illustrations"])
+                           if "shared_figures" in context else None)
+            result = _validate_chapter_reply(reply, evidence, chapter, resolutions, previous=previous,
+                                             figure_refs=figure_refs)
             sources = _context_illustrations(context)
             for block in result["chapters"][0]["blocks"]:
                 source = sources.get(block["illustration_id"])
@@ -609,7 +656,7 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
 
 @timed_step("chapter_merge")
 def _merge_chapters(parts: list[dict], outline: dict, evidence: dict,
-                    resolutions: dict | None = None) -> dict:
+                    resolutions: dict | None = None, *, shared=None, contexts=None) -> dict:
     notes = {"title": outline["title"], "language": "ru", "chapters": [],
              "glossary": outline["glossary"], "issues": []}
     glossary = {entry["term"]: entry for entry in notes["glossary"]}
@@ -619,6 +666,8 @@ def _merge_chapters(parts: list[dict], outline: dict, evidence: dict,
         glossary.update({entry["term"]: entry for entry in part["glossary"]})
         issues.update({issue["id"]: issue for issue in part["issues"]})
     notes["glossary"], notes["issues"] = list(glossary.values()), list(issues.values())
+    if shared is not None:
+        notes = shared.apply(notes, contexts, evidence)
     return validate_notes(notes, evidence, resolutions, finalized=True)
 
 
@@ -665,7 +714,7 @@ def _chapter_budget_error(context: dict, outline: dict,
     from .schemas import LectureNotes
 
     # Conservative local size caps, not a model-specific token calculation.
-    text = _instructions(order) + _chapter_prompt(context, outline, glossary, topics)
+    text = _instructions(order, context) + _chapter_prompt(context, outline, glossary, topics)
     text += json.dumps(LectureNotes.model_json_schema(), ensure_ascii=False)
     size = len(text.encode("utf-8"))
     if size > MAX_CHAPTER_TEXT_BYTES:
@@ -696,11 +745,13 @@ def _split_chapter(chapter: dict) -> list[dict] | None:
 
 @timed_step("outline_preparation")
 def _bounded_outline(evidence: dict, outline: dict, *, job: Path | None = None,
-                     order=NoteOrder.CHRONOLOGICAL) -> dict:
+                     order=NoteOrder.CHRONOLOGICAL, shared=None) -> dict:
     chapters = []
 
     def append(chapter):
         context = chapter_context(evidence, chapter)
+        if shared is not None:
+            shared.prepare_context(context)
         reason = _chapter_budget_error(context, outline, outline["glossary"], job=job,
                                       evidence=evidence, order=order)
         split = _split_chapter(chapter) if reason else None
@@ -803,7 +854,7 @@ class ChapterDrafts:
         self.topics = {}
         self.status = {}
 
-    def generate(self, evidence, chapter, *, previous):
+    def generate(self, evidence, chapter, *, previous, shared=None):
         """Return the accepted draft, or persist two children for the caller to visit."""
         from .auth import PlanAccessError
         from .illustrations import illustration_index
@@ -813,7 +864,9 @@ class ChapterDrafts:
         job, outline, client = self.job, self.outline, self.client
         handoff = self.workspace / "handoff"
         context = chapter_context(evidence, chapter)
-        if illustration_index(context):
+        if shared is not None:
+            shared.prepare_context(context)
+        elif illustration_index(context):
             context["prior_illustrations"] = _prior_illustrations(previous, evidence)
         topics = list(self.topics.values())
         reason = _chapter_budget_error(context, outline, self.glossary, topics,
@@ -824,7 +877,7 @@ class ChapterDrafts:
         self.contexts[chapter["id"]] = json.loads(text)
         inputs = handoff / "inputs" / chapter["id"]
         write_json(inputs / "context.json", self.contexts[chapter["id"]])
-        instructions = _instructions(self.order)
+        instructions = _instructions(self.order, context)
         (inputs / "prompt.txt").write_text(instructions, encoding="utf-8")
         _export_images(job, evidence, context, inputs)
         requests = handoff / "requests" / chapter["id"]
@@ -870,11 +923,121 @@ class ChapterDrafts:
             shutil.rmtree(parent_inputs)
 
 
+class SharedEditionDrafts(ChapterDrafts):
+    """Draft each ready chapter against the verified figures of the primary edition."""
+
+    def __init__(self, job, outline, client, order):
+        path = order.workspace(job) / "review-resolutions.json"
+        super().__init__(job, outline, client, read_json(path) if path.exists() else {}, {}, order)
+        self.parts = []
+        self.failure = None
+
+    def advance(self, evidence, canonical, through, next_frame=math.inf):
+        from .auth import PlanAccessError
+        from .openai_client import ResponseError
+        from .rendering import RenderError
+
+        if self.failure:
+            return
+        shared = SharedFigures(canonical, evidence)
+        while len(self.parts) < len(self.outline["chapters"]):
+            chapter = self.outline["chapters"][len(self.parts)]
+            overlap = min(60, (chapter["end"] - chapter["start"]) / 4)
+            if chapter["end"] > through or next_frame <= chapter["end"] + overlap:
+                break
+            notes_phase(f"drafting {self.order} {chapter['id']}")
+            try:
+                with timed_step(f"{self.order}/{chapter['id']}"):
+                    part = self.generate(evidence, chapter, previous=[], shared=shared)
+            except (PlanAccessError, ResponseError, ValueError, RenderError, OSError) as error:
+                self.failure = {"status": "manual_required", "chapter": chapter["id"], "reason": str(error)}
+                write_json(self.workspace / "handoff/status.json", self.failure)
+                print(f"Notes {self.order} {chapter['id']}: {error}", flush=True)
+                return
+            if part is not None:
+                self.parts.append(part)
+
+    def publish(self, evidence, canonical):
+        from .rendering import RenderError
+
+        if len(self.parts) < len(self.outline["chapters"]) and not self.failure:
+            self.advance(evidence, canonical, math.inf)
+        shared = SharedFigures(canonical, evidence)
+        if not self.failure:
+            try:
+                result = _merge_chapters(self.parts, self.outline, evidence, self.resolutions,
+                                         shared=shared, contexts=self.contexts)
+                return publish_notes(self.job, self.outline, result, self.order)
+            except (ValueError, RenderError) as error:
+                self.failure = {"status": "manual_required", "reason": str(error)}
+                write_json(self.workspace / "handoff/status.json", self.failure)
+        return export_handoff(self.job, evidence, self.outline, contexts=self.contexts,
+                              order=self.order, shared=shared)
+
+
+def _draft_editions(job, evidence, outline, client, contexts, resolutions):
+    from .chapter_pipeline import ChapterNotes
+
+    primary = ChapterNotes(job, outline, client, contexts)
+    order = NoteOrder.LOGICAL
+    logical = SharedEditionDrafts(job, load_outline(job, evidence, order), client, order)
+    clear_handoff(logical.workspace / "handoff")
+    prepare_handoff(job, logical.outline, order)
+    write_json(logical.workspace / "outline.json", logical.outline)
+    binding = fingerprint(evidence)
+    position = 0
+    while position < len(outline["chapters"]):
+        chapter = outline["chapters"][position]
+        with timed_step("chapter/" + chapter["id"]):
+            if not primary.process(evidence, chapter, binding):
+                continue
+            logical.advance(evidence, primary.result, chapter["end"])
+        position += 1
+    canonical = validate_notes(primary.result, evidence, resolutions, finalized=True)
+    result = publish_notes(job, outline, canonical)
+    secondary = logical.publish(evidence, canonical)
+    return secondary if secondary.name == "handoff" else result
+
+
 def _read_import(source: Path, outline: dict):
     # Bind replies to the supplied outline before either edition replaces handoff diagnostics.
     if source.is_dir():
         return outline, False, [read_json(source / f"{ch['id']}.json") for ch in outline["chapters"]]
     return outline, True, [read_json(source)]
+
+
+def published_figures(job, evidence, order):
+    workspace = order.workspace(job)
+    manifest = order.project(job, existing=True) / "project.json"
+    if (manifest.is_file() and (workspace / "notes.json").is_file()
+            and read_json(manifest).get("evidence_fingerprint") == fingerprint(evidence)):
+        return validate_notes(read_json(workspace / "notes.json"), evidence, finalized=True)
+    return None
+
+
+def _import_with_shared_figures(job, evidence, incoming, order, shared, resolutions):
+    from .schemas import LectureNotes
+
+    outline, complete, replies = incoming
+    parts = [LectureNotes.model_validate(reply).model_dump() for reply in replies]
+    if complete:
+        source = parts[0]
+        chapters = source["chapters"]
+        outline = validate_outline({"title": source["title"], "glossary": source["glossary"],
+                                    "chapters": [{k: c[k] for k in ("id", "title", "start", "end")}
+                                                 for c in chapters]}, evidence)
+        parts = [dict(source, chapters=[chapter]) for chapter in chapters]
+    contexts = {}
+    for part, expected in zip(parts, outline["chapters"], strict=True):
+        if len(part["chapters"]) != 1 or any(part["chapters"][0][k] != expected[k]
+                                            for k in ("id", "start", "end")):
+            raise ValueError(f"Response must contain exactly chapter {expected['id']} with its timestamps")
+        context = chapter_context(evidence, expected)
+        shared.prepare_context(context)
+        contexts[expected["id"]] = _model_context(context, outline, outline["glossary"])
+    result = _merge_chapters(parts, outline, evidence, resolutions, shared=shared, contexts=contexts)
+    export_handoff(job, evidence, outline, contexts=contexts, order=order)
+    return publish_notes(job, outline, result, order)
 
 
 @record_run("notes")
@@ -891,11 +1054,16 @@ def generate_notes(job: Path, state_dir: Path, *, imported: Path | None = None,
     check_job(job)
     evidence = incoming = None
     results = []
-    for edition in orders:
+    paired = len(orders) == 2 and not manual and imported is None
+    secondary = NoteOrder.LOGICAL.workspace(job) / "handoff" if paired else None
+    canonical = None
+    for edition in (orders[:1] if paired else orders):
         handoff = edition.workspace(job) / "handoff"
         info = {"mode": "manual" if manual else "import" if imported else "automatic",
                 "status": "running", "rebuild": rebuild}
         write_json(handoff / "run.json", info)
+        if secondary:
+            write_json(secondary / "run.json", info)
         print(f"Notes inputs and requests ({edition}): {handoff}", flush=True)
         try:
             if evidence is None:
@@ -906,20 +1074,32 @@ def generate_notes(job: Path, state_dir: Path, *, imported: Path | None = None,
                 require_content(evidence)
                 if imported is not None:
                     incoming = _read_import(Path(imported), load_outline(job, evidence, edition))
+                if len(orders) == 1:
+                    sibling = next(other for other in NoteOrder if other != edition)
+                    canonical = published_figures(job, evidence, sibling)
             result = _run_notes(job, state_dir, evidence, incoming=incoming, manual=manual,
-                                client=client, proxy=proxy, order=edition)
+                                client=client, proxy=proxy, order=edition, paired=paired,
+                                canonical=canonical)
             info["status"] = "handoff" if result == handoff else "completed"
             results.append(result)
+            if len(orders) == 2 and not paired:
+                if imported and result != handoff:
+                    canonical = read_json(edition.workspace(job) / "notes.json")
+                elif manual:
+                    canonical = published_figures(job, evidence, edition)
         except BaseException:
             info["status"] = "failed"
             raise
         finally:
             write_json(handoff / "run.json", info)
+            if secondary:
+                status = "handoff" if results and results[0].name == "handoff" else info["status"]
+                write_json(secondary / "run.json", dict(info, status=status))
     return next((path for path in results if path.name == "handoff"), results[0])
 
 
 def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: bool, client,
-               proxy: str | None, order: NoteOrder) -> Path:
+               proxy: str | None, order: NoteOrder, paired=False, canonical=None) -> Path:
     from .illustrations import illustration_index
     from .rendering import RenderError
 
@@ -927,21 +1107,23 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
     resolutions_file = workspace / "review-resolutions.json"
     resolutions = read_json(resolutions_file) if resolutions_file.exists() else {}
     outline_file = workspace / "outline.json"
+    shared = SharedFigures(canonical, evidence) if canonical is not None else None
     if incoming:
         outline, complete_import, replies = incoming
     else:
-        outline = _bounded_outline(evidence, load_outline(job, evidence, order), job=job, order=order)
+        outline = _bounded_outline(evidence, load_outline(job, evidence, order), job=job, order=order,
+                                   shared=shared)
     write_json(outline_file, outline)
     handoff = workspace / "handoff"
     clear_handoff(handoff)
     contexts = {}
     if not incoming:
-        handoff = export_handoff(job, evidence, outline, contexts=contexts, order=order)
+        handoff = export_handoff(job, evidence, outline, contexts=contexts, order=order, shared=shared)
     if manual:
         folder = handoff
         warnings = [f"{chapter['id']}: {reason}. No evidence was omitted."
                     for chapter in outline["chapters"]
-                    if (reason := _chapter_budget_error(chapter_context(evidence, chapter),
+                    if (reason := _chapter_budget_error(read_json(folder / "inputs" / chapter["id"] / "context.json"),
                                                        outline, outline["glossary"], job=job,
                                                        evidence=evidence, order=order))]
         if warnings:
@@ -952,6 +1134,8 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
             (folder / "status.json").unlink(missing_ok=True)
         return folder
     if incoming:
+        if shared is not None:
+            return _import_with_shared_figures(job, evidence, incoming, order, shared, resolutions)
         if complete_import:
             notes = validate_notes(replies[0], evidence, resolutions, finalized=True)
             imported_outline = {"title": notes["title"], "chapters": [
@@ -991,6 +1175,12 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
 
         try:
             client = client or PlanClient(state_dir, proxy=proxy)
+            if paired:
+                return _draft_editions(job, evidence, outline, client, contexts, resolutions)
+            if shared is not None:
+                drafts = SharedEditionDrafts(job, outline, client, order)
+                drafts.advance(evidence, canonical, math.inf)
+                return drafts.publish(evidence, canonical)
             drafts = ChapterDrafts(job, outline, client, resolutions, contexts, order)
             parts = []
             position = 0

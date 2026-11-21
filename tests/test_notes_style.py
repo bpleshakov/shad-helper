@@ -91,7 +91,11 @@ def test_automatic_and_manual_allowances_match_without_truncating_notes(tmp_path
 
         def complete(self, instructions, prompt, schema=None):
             context = json.loads(prompt)
-            assert context == manual_context
+            if "shared_figures" in context:
+                assert context == dict(manual_context, shared_figures=[], pending_illustrations={},
+                                       required_illustration_ids=[])
+            else:
+                assert context == manual_context
             assert context["writing_budget"] == {"target_words": 9, "dense_words": 17}
             return {"title": data["title"], "chapters": [{**context["chapter"], "blocks": [
                 {"id": "ch001_proof", "kind": "text", "content": content,

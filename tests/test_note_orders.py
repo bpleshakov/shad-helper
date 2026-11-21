@@ -44,7 +44,8 @@ def test_prompts_caches_and_manual_handoffs_are_independent(lecture):
     primary = lecture / "checkpoints/notes/ch001.json"
     saved = primary.read_bytes()
     assert notes.generate_notes(lecture, lecture, client=client) == lecture / "notes/chronological/main.tex"
-    assert client.calls == [(prompt, chapter) for prompt in (notes.INSTRUCTIONS, notes.LOGICAL_INSTRUCTIONS)
+    shared_prompt = notes._instructions(NoteOrder.LOGICAL, {"shared_figures": []})
+    assert client.calls == [(prompt, chapter) for prompt in (notes.INSTRUCTIONS, shared_prompt)
                             for chapter in ("ch001", "ch002")]
     assert notes.INSTRUCTIONS.replace(notes._CHRONOLOGY, "") == notes.LOGICAL_INSTRUCTIONS
     assert "Сохраняй хронологический порядок" not in notes.LOGICAL_INSTRUCTIONS
@@ -52,12 +53,12 @@ def test_prompts_caches_and_manual_handoffs_are_independent(lecture):
     notes.generate_notes(lecture, lecture, client=client)
     assert len(client.calls) == 4
     notes.generate_notes(lecture, lecture, manual=True)
-    for order, instructions in zip(NoteOrder, (notes.INSTRUCTIONS, notes.LOGICAL_INSTRUCTIONS), strict=True):
+    for order, instructions in zip(NoteOrder, (notes.INSTRUCTIONS, shared_prompt), strict=True):
         folder = order.workspace(lecture) / "handoff"
         assert (folder / "inputs/ch001/prompt.txt").read_text() == instructions
         assert f"--order {order}" in (folder / "README.txt").read_text()
     notes.generate_notes(lecture, lecture, client=client, rebuild=True, order="logical")
-    assert client.calls[4:] == [(notes.LOGICAL_INSTRUCTIONS, ch) for ch in ("ch001", "ch002")]
+    assert client.calls[4:] == [(shared_prompt, ch) for ch in ("ch001", "ch002")]
     assert primary.read_bytes() == saved
 
 

@@ -64,12 +64,6 @@ def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str
                     result = chapters.result
                 if result.resolve() != orders[0].project(job) / "main.tex":
                     raise RuntimeError(f"Notes require manual completion: {result}")
-                # The video worker drafted the first edition while frames were being extracted.
-                if chapters.worker is not None:
-                    for edition in orders[1:]:
-                        result = generate_notes(job, state_dir, rebuild=rebuild, proxy=proxy, order=edition)
-                        if result.resolve() != edition.project(job) / "main.tex":
-                            raise RuntimeError(f"Notes require manual completion: {result}")
                 stage = "render"
                 print(f"{label}: {stage}", flush=True)
                 pdf = render(job, rebuild=rebuild, order=order)

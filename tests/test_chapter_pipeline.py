@@ -20,7 +20,7 @@ from shad_helper.chapter_progress import (
     notes_display,
     notes_phase,
 )
-from shad_helper.jobs import read_json, sha256_file, write_json
+from shad_helper.jobs import fingerprint, read_json, sha256_file, write_json
 from shad_helper.openai_client import ResponseError
 from shad_helper.openai_usage import command_usage, track_request
 from shad_helper.run_diagnostics import chapter_overlap_seconds, timed_step
@@ -120,6 +120,80 @@ def simulate_vision(monkeypatch, after=lambda _: None, *, illustration=False):
             after(batch[-1]["id"])
         return {"items": items, "diagnostics": {"fresh_items": len(items)}}
     monkeypatch.setattr(extraction, "_vision_worker", vision)
+
+
+def test_both_editions_use_ready_chapters_and_one_verified_figure(lecture, monkeypatch):
+    media, out, job, client, _ = lecture
+    logical_ready = Event()
+    order = []
+    complete = client.complete
+
+    def draft(instructions, text, **kwargs):
+        context = json.loads(text)
+        shared = context.get("shared_figures")
+        order.append((context["chapter"]["id"], shared is not None))
+        result = complete(instructions, text, **kwargs)
+        if shared is not None:
+            prose = result["chapters"][0]["blocks"][0]
+            prose.update(id=prose["id"] + "_logical", content="Другое изложение.", topic="Другая тема",
+                         figure_refs=[b["id"] for b in shared])
+            if shared and any(b["in_chapter"] for b in shared):
+                assert [label for label, _ in kwargs["images"]] == [
+                    "FIGURE " + b["id"] for b in shared if b["in_chapter"]]
+                logical_ready.set()
+        return result
+
+    def after(frame):
+        if frame == "f2":
+            assert logical_ready.wait(10)
+            assert not (job / "evidence.json").exists()
+    monkeypatch.setattr(client, "complete", draft)
+    monkeypatch.setattr(pipeline, "generate_notes", Mock(side_effect=AssertionError("whole lecture pass")))
+    verify = Mock(wraps=chapter_pipeline.finalize_illustrations)
+    monkeypatch.setattr(chapter_pipeline, "finalize_illustrations", verify)
+    simulate_vision(monkeypatch, after, illustration=True)
+    assert pipeline.run_pipeline([media], out, out)
+    assert order == [(ch, shared) for ch in ("ch001", "ch002", "ch003") for shared in (False, True)]
+    chrono = read_json(job / "notes.json")["chapters"]
+    logical = read_json(job / "logical/notes.json")["chapters"]
+    assert [ch["illustration_coverage"] for ch in chrono] == [ch["illustration_coverage"] for ch in logical]
+    target = logical[0]["illustration_coverage"][0]["block_id"]
+    assert logical[0]["blocks"][0]["figure_refs"] == [target]
+    assert logical[0]["blocks"][1]["topic"] == "Другая тема"
+    assert chrono[0]["blocks"][0]["content"] != logical[0]["blocks"][0]["content"]
+    primary, secondary = ({p.name: sha256_file(p) for p in folder.glob("figures/*.png")}
+                          for folder in (job / "notes/chronological", job / "notes/logical"))
+    assert primary and primary == secondary
+    attempts = verify.call_count
+    assert attempts and not (job / "logical/handoff/verification").exists()
+    order.clear()
+    simulate_vision(monkeypatch, illustration=True)
+    assert pipeline.run_pipeline([media], out, out)
+    assert not order and verify.call_count == attempts
+
+
+@pytest.mark.parametrize("changed_last_frame", [False, True])
+def test_single_edition_streams_with_a_current_sibling_and_replays_changed_evidence(
+        lecture, monkeypatch, changed_last_frame):
+    media, out, job, client, _ = lecture
+    simulate_vision(monkeypatch, illustration=True)
+    assert pipeline.run_pipeline([media], out, out, order="chronological")
+    if changed_last_frame:
+        saved = read_json(job / "evidence.json")
+        saved["visuals"][-1]["text"] = "Earlier extraction"
+        write_json(job / "evidence.json", saved)
+        project = job / "notes/chronological/project.json"
+        write_json(project, dict(read_json(project), evidence_fingerprint=fingerprint(saved)))
+    client.calls.clear()
+    verify = Mock(wraps=chapter_pipeline.finalize_illustrations)
+    monkeypatch.setattr(chapter_pipeline, "finalize_illustrations", verify)
+    monkeypatch.setattr(pipeline, "generate_notes", Mock(side_effect=AssertionError("late edition")))
+    assert pipeline.run_pipeline([media], out, out, order="logical")
+    assert "shared_figures" in client.calls[0][1]
+    assert bool(verify.call_count) == changed_last_frame
+    assert ("shared_figures" in client.calls[-1][1]) != changed_last_frame
+    accepted = read_json(job / "logical/notes.json")["chapters"]
+    assert accepted[0]["illustration_coverage"] == read_json(job / "notes.json")["chapters"][0]["illustration_coverage"]
 
 
 @pytest.mark.parametrize("mode", ["frames", "video"])

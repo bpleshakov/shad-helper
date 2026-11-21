@@ -420,7 +420,17 @@ def write_project(job: Path, notes: dict, *, asset_job: Path | None = None,
                     figure_topic = " ".join((block.get("topic") or "").split()).casefold()
                     topic = titles.get(figure_topic, title)
                 topics.setdefault(topic.casefold(), (topic, []))[1].append((chapter, block))
-        sections = topics.values()
+        sections = []
+        for title, blocks in topics.values():
+            figures = {b["id"]: (ch, b) for ch, b in blocks if b["kind"] in FIGURE_KINDS}
+            referenced = {ref for _, b in blocks for ref in b.get("figure_refs", []) if ref in figures}
+            ordered = []
+            for chapter, block in blocks:
+                if block["id"] in referenced:
+                    continue
+                ordered.append((chapter, block))
+                ordered.extend(figures.pop(ref) for ref in block.get("figure_refs", []) if ref in figures)
+            sections.append((title, ordered))
     for number, (title, blocks) in enumerate(sections, 1):
         lines = ["\\section{" + escape_text(title) + "}"]
         grouped_figure = None

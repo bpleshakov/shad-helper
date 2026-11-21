@@ -69,8 +69,11 @@ and the lecture so far. Redirected output records chapter and phase transitions.
 Audio-only runs proceed from transcription to notes.
 
 By default, `run` and `notes` generate both editions from the same extraction.
-Each edition gets a separate notes-model draft per uncached chapter. In video runs
-the chronological draft overlaps frame extraction and the logical draft follows.
+The notes worker writes both texts as each chapter becomes ready. It drafts the
+chronological chapter, verifies its figures, and supplies the accepted figures
+to the logical chapter. Both editions use the same figure files and observation
+coverage. Each authoring request chooses the references for its own prose.
+Later chapters can supply a more complete figure and update references in both editions.
 
 | Edition | Editable LaTeX | PDF |
 | --- | --- | --- |
@@ -518,16 +521,18 @@ Ordinary source citations create no footnotes; only marked uncertainty does.
 The PDF has a compact title followed by topical sections, and no review
 appendix. Review issues remain available in the JSON files and through `review`.
 Figures stay with the surrounding material in chronological notes and follow their
-topic in logical notes. Prose uses `figure_refs` with stable figure block IDs;
-the renderer supplies numbered links and updates them after consolidation.
+topic in logical notes, beside the first paragraph in that topic that references them.
+Prose uses `figure_refs` with stable figure block IDs. The renderer supplies
+numbered links and updates them after consolidation.
 Transcription warnings are informational: inspect or correct them before notes
 when needed. They are ignored by note generation rather than carried into review.
 
 Each edition has its own `notes.json`, `review.json`, outline, chapter checkpoints,
 and handoff. These live under `JOB/` for chronological notes and `JOB/logical/` for
 logical notes. The editable LaTeX projects live under `JOB/notes/<order>/`. The first logical draft uses
-the job's saved outline if present. Both editions read the job's original evidence
-and share content-addressed illustration assets.
+the job's saved outline if present. When regenerating one edition, a published
+sibling with matching lecture evidence supplies its verified figures. A fresh
+single-edition run selects and checks its own figures.
 `notes` regenerates the selected projects. `--rebuild` first deletes each selected
 edition's LaTeX project, `notes.json`,
 `review.json`, `outline.json`, the entire `handoff/` including old run archives,

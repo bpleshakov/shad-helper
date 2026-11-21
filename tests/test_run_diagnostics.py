@@ -184,8 +184,12 @@ def test_real_notes_build_records_cache_reconciliation_and_project_steps(tmp_pat
         assert report["command"] == "notes" and report["status"] == "completed"
         steps = report["steps"][0]["steps"]
         names = [step["name"] for step in steps]
-        assert {"outline_preparation", "handoff_export", "checkpoint/notes/ch001",
-                "chapter_merge", "figure_reconciliation", "latex_project"} <= set(names)
-        generated = next(step for step in steps if step["name"] == "checkpoint/notes/ch001")
-        assert generated["status"] == expected_status
-        assert generated["elapsed_seconds"] == (2 if expected_status == "completed" else 0)
+        assert {"outline_preparation", "handoff_export", "chapter/ch001",
+                "chapter_merge", "latex_project"} <= set(names)
+        chapter = next(step for step in steps if step["name"] == "chapter/ch001")["steps"]
+        logical = next(step for step in chapter if step["name"] == "logical/ch001")["steps"]
+        assert ("figure_reconciliation" in {step["name"] for step in chapter}) == (expected_status == "completed")
+        for edition in (chapter, logical):
+            generated = next(step for step in edition if step["name"] == "checkpoint/notes/ch001")
+            assert generated["status"] == expected_status
+            assert generated["elapsed_seconds"] == (2 if expected_status == "completed" else 0)
