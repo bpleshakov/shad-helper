@@ -4,7 +4,8 @@ import re
 from itertools import pairwise
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")]
 FIGURE_KINDS = {"diagram", "screenshot", "illustration"}
@@ -58,7 +59,7 @@ class NoteBlock(StrictModel):
     uncertain_fragments: list[UncertainFragment] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def valid_uncertain_fragments(self):
+    def valid_uncertain_fragments(self, info: ValidationInfo):
         if len(self.figure_refs) != len(set(self.figure_refs)):
             raise ValueError("Figure references must be unique")
         if self.figure_refs and self.kind not in {
@@ -68,7 +69,9 @@ class NoteBlock(StrictModel):
         if self.illustration_crop_id and not self.illustration_id:
             raise ValueError("Refined crops require an illustration ID")
         if self.kind in {"screenshot", "illustration"} and not self.illustration_id:
-            raise ValueError("Raster figures require an illustration ID")
+            frames = (info.context or {}).get("cited_frames", ())
+            if self.generated_image_id or not any(i in frames for i in self.evidence_ids):
+                raise ValueError("Raster figures require an illustration ID")
         if self.generated_image_id and self.kind != "illustration":
             raise ValueError("Only generated illustrations may select a generated image")
         if self.illustration_id and self.kind not in FIGURE_KINDS:
@@ -113,6 +116,9 @@ class NoteBlock(StrictModel):
 class IllustrationCoverage(StrictModel):
     illustration_id: Identifier
     block_id: Identifier | Literal[""] = ""
+    # Only the publication verifier can establish coverage by several finished figures.
+    additional_block_ids: SkipJsonSchema[list[Identifier]] = Field(
+        default_factory=list, exclude_if=lambda ids: not ids)
     exclusion_reason: Literal[
         "", "decoration", "lecturer_or_clothing", "code_or_interface",
         "text_or_formulas", "no_instructional_visual", "unresolved",
@@ -122,7 +128,19 @@ class IllustrationCoverage(StrictModel):
     def represented_or_excluded(self):
         if bool(self.block_id) == bool(self.exclusion_reason):
             raise ValueError("Illustration coverage requires either a block or an exclusion reason")
+        if self.additional_block_ids and (not self.block_id or self.block_id in self.additional_block_ids
+                or len(self.additional_block_ids) != len(set(self.additional_block_ids))):
+            raise ValueError("Joint illustration coverage requires distinct figure blocks")
         return self
+
+
+def coverage_blocks(item: dict) -> list[str]:
+    return [item["block_id"], *item.get("additional_block_ids", [])] if item["block_id"] else []
+
+
+def replacement_blocks(value: str | list[str]) -> list[str]:
+    """Older decisions and single-figure replacements store just the ID."""
+    return [value] if isinstance(value, str) else value
 
 
 class Chapter(StrictModel):

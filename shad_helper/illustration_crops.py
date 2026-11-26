@@ -10,8 +10,8 @@ import pymupdf
 
 from . import crop_validation, illustration_stitching
 from .auth import PlanAccessError
-from .illustrations import illustration_index, native_frames, resolve_illustration
-from .jobs import fingerprint, read_json, sha256_file, write_json
+from .illustrations import illustration_index, native_frames, resolve_source_asset
+from .jobs import VIDEO_EVIDENCE_VERSION, fingerprint, read_json, sha256_file, write_json
 from .openai_client import DEFAULT_REASONING_EFFORT, ResponseError
 from .run_diagnostics import record_requests, request_operation, timed_step
 
@@ -163,14 +163,17 @@ def _valid_box(box, size):
             and 0 <= box[1] < box[3] <= size[1])
 
 
-def resolve_crop(job: Path, evidence: dict, identifier: str, crop_id: str = "") -> Path:
+def resolve_crop(job: Path, evidence: dict, identifier: str, crop_id: str = "", *, for_screenshot=False) -> Path:
     """Resolve a source-bound derivative, or the original managed illustration."""
-    source = resolve_illustration(job, evidence, identifier)
+    job = Path(job).resolve()
+    source, observation = _crop_source(job, evidence, identifier)
+    cited_frame = identifier == observation["visual_id"]
     if not crop_id:
+        if cited_frame:
+            raise ValueError("A cited video frame requires a verified figure crop")
         return source
     if not isinstance(crop_id, str) or not re.fullmatch(r"[a-f0-9]{64}", crop_id):
         raise ValueError("Invalid illustration crop ID")
-    job = Path(job).resolve()
     root = _confined(job, Path("illustration-crops") / crop_id)
     try:
         record = read_json(_confined(job, root.relative_to(job) / "crop.json"))
@@ -179,6 +182,14 @@ def resolve_crop(job: Path, evidence: dict, identifier: str, crop_id: str = "") 
                 or inputs["illustration_id"] != identifier
                 or inputs["source_sha256"] != sha256_file(source)):
             raise ValueError("Illustration crop does not match its source")
+        cited_redraw = (cited_frame and inputs.get("purpose") == "reconstruction"
+                        and inputs.get("verification_purpose") == "screenshot")
+        if cited_frame and (record["version"] != 2 or (inputs["purpose"] != "screenshot" and not cited_redraw)
+                            or record["frame"] != inputs["reference_frame"]
+                            or record["frame"]["visual_id"] != identifier
+                            or record["frame"]["sha256"] != inputs["source_sha256"]
+                            or inputs["verification_schema"] != crop_validation.SOURCE_KIND_SCHEMA):
+            raise ValueError("Cited drawing lacks verification against its own frame")
         if record["version"] in (2, 3):
             verification = record["verification"]
             frames = ([inputs["reference_frame"], *inputs["nearby_frames"]]
@@ -186,11 +197,15 @@ def resolve_crop(job: Path, evidence: dict, identifier: str, crop_id: str = "") 
             if (record["frame"] not in frames
                     or not crop_validation.valid_crop_verdict(verification["result"], classify=(
                         inputs.get("verification_schema") == crop_validation.SOURCE_KIND_SCHEMA))
-                    or verification["result"]["verdict"] != "pass"
                     or verification["image_sha256"] != record["image_sha256"]
                     or verification["frame_sha256"] != record["frame"]["sha256"]
                     or verification["box"] != record["box"]):
                 raise ValueError("Illustration crop lacks matching visual verification")
+            if verification["result"]["verdict"] != "pass":
+                if not cited_redraw or not crop_validation.usable_for_redraw(verification["result"]):
+                    raise ValueError("Illustration crop lacks matching visual verification")
+                if for_screenshot:
+                    raise ValueError("This drawing source did not pass screenshot cleanliness verification")
             if record["version"] == 3:
                 if (inputs["stitching_version"] != 1 or frames != [record["frame"]]
                         or record["frame"]["stitch"]["illustration_id"] != identifier
@@ -231,6 +246,28 @@ def _native_frame(job, media_hash, visual):
     pixels = _png(path)
     return path, {"visual_id": visual_id, "timestamp": visual["timestamp"],
                   "sha256": sha256_file(path), "size": [pixels.width, pixels.height]}
+
+
+def _crop_source(job, evidence, identifier):
+    observation = illustration_index(evidence).get(identifier)
+    if observation is not None:
+        return resolve_source_asset(job, observation), observation
+    return cited_frame_source(job, evidence, identifier)
+
+
+def cited_frame_source(job, evidence, identifier):
+    media_hash = evidence.get("media", {}).get("sha256", "")
+    if (evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION
+            and isinstance(media_hash, str) and re.fullmatch(r"[a-f0-9]{64}", media_hash)):
+        for visual in evidence["visuals"]:
+            if visual["id"] == identifier:
+                path, frame = _native_frame(job, media_hash, visual)
+                descriptions = [item["description"] for item in visual["diagrams"]]
+                return path, {"id": identifier, "visual_id": identifier, "status": visual["status"],
+                              "timestamp": visual["timestamp"], "source_kind": "unknown",
+                              "box": [0, 0, 1, 1], "image_sha256": frame["sha256"],
+                              "description": " ".join(descriptions) or visual["text"] or "Кадр лекции"}
+    raise ValueError(f"Unknown illustration ID: {identifier}")
 
 
 def _nearby_frames(job, evidence, media_hash, reference):
@@ -319,7 +356,7 @@ def _proposal(client, inputs, frame, reference_path, candidate, feedback, folder
     images = [("FULL_FRAME", folder / "frame.png"), ("CANDIDATE", folder / "candidate.png")]
     if feedback:
         context["repair_feedback"] = feedback
-    instructions = CROP_INSTRUCTIONS
+    instructions = inputs["instructions"]
     if "stitch" in metadata:
         for index, native in enumerate(metadata["stitch"]["sources"], 1):
             target = folder / f"source-frame-{index:02d}.png"
@@ -372,6 +409,7 @@ def _verify(client, inputs, frame, box, folder):
             images.append((f"SOURCE_FRAME_{index}", verification / f"source-frame-{index:02d}.png"))
         instructions += "\n" + STITCH_INSTRUCTIONS
     context = {key: inputs[key] for key in ("description", "figure", "purpose")}
+    context["purpose"] = inputs.get("verification_purpose", inputs["purpose"])
     context.update(box=box, frame=frame, original_frame=inputs["reference_frame"], warnings=warnings)
     schema = inputs["verification_schema"]
     verdict = _request(client, instructions, context, schema, images, verification)
@@ -485,14 +523,14 @@ def refine_crop(job: Path, evidence: dict, block: dict, client,
     attempt = folder / f"attempt-{len(list(folder.glob('attempt-*'))) + 1:02d}"
     attempt.mkdir(parents=True, exist_ok=True)
     try:
-        source = resolve_illustration(job, evidence, identifier)
-        observation = illustration_index(evidence)[identifier]
+        source, observation = _crop_source(job, evidence, identifier)
         media_hash = evidence.get("media", {}).get("sha256", "")
         if not re.fullmatch(r"[a-f0-9]{64}", media_hash):
             raise ValueError("Native frame identity is unavailable")
         reference_path, reference = _native_frame(job, media_hash, {
             "id": observation["visual_id"], "timestamp": observation["timestamp"]})
-        nearby = _nearby_frames(job, evidence, media_hash, reference)
+        cited_frame = identifier == observation["visual_id"]
+        nearby = [] if cited_frame else _nearby_frames(job, evidence, media_hash, reference)
         inputs = {
             "illustration_id": identifier, "source_sha256": sha256_file(source),
             "reference_frame": reference, "nearby_frames": [item[1] for item in nearby],
@@ -508,9 +546,19 @@ def refine_crop(job: Path, evidence: dict, block: dict, client,
             "selection_instructions": SOURCE_SELECTION_INSTRUCTIONS,
             "selection_schema": SOURCE_SELECTION_SCHEMA,
         }
-        if observation["source_kind"] == "unknown" and inputs["purpose"] == "screenshot":
+        cited_redraw = cited_frame and inputs["purpose"] == "reconstruction"
+        if cited_redraw:
+            # Locate a complete source for drawing. Independently judge whether these pixels can also be printed.
+            inputs["verification_purpose"] = "screenshot"
+        if observation["source_kind"] == "unknown" and (inputs["purpose"] == "screenshot" or cited_redraw):
             inputs["verification_instructions"] += crop_validation.SOURCE_KIND_INSTRUCTIONS
             inputs["verification_schema"] = crop_validation.SOURCE_KIND_SCHEMA
+        if cited_frame:
+            inputs["instructions"] += ("\nCANDIDATE is the entire cited frame. No figure has been located yet. "
+                                       "Look for the particular drawing specified by figure.caption and figure.content.")
+            inputs["verification_instructions"] += ("\nThe notes cite this frame for the drawing in figure.content. "
+                "Check that the crop actually shows the claimed relationships and drawing stage. "
+                "The description of the board alone cannot establish identity.")
         crop_id = fingerprint(inputs)
         cache = _confined(job, Path("illustration-crops") / crop_id)
         shutil.copyfile(reference_path, attempt / "frame.png")
@@ -522,7 +570,7 @@ def refine_crop(job: Path, evidence: dict, block: dict, client,
                 cached = None
         except ValueError:
             cached = None
-        if cached is None:
+        if cached is None and not cited_frame:
             compatible = _compatible_crop(job, evidence, identifier, inputs)
             if compatible is not None:
                 crop_id, cached, record = compatible
@@ -563,7 +611,7 @@ def refine_crop(job: Path, evidence: dict, block: dict, client,
                 original_unusable = response["status"] == "unusable"
             if response["status"] == "cropped":
                 verdict = _verify(client, inputs, frame[1], response["box"], proposal)
-                if verdict["verdict"] == "pass":
+                if verdict["verdict"] == "pass" or (cited_redraw and crop_validation.usable_for_redraw(verdict)):
                     return _save_crop(job, evidence, identifier, inputs, frame[1], response,
                                       verdict, proposal, attempt, repair, selection_retry)
                 feedback, action = verdict, verdict["repair"]
@@ -586,7 +634,7 @@ def refine_crop(job: Path, evidence: dict, block: dict, client,
                     break
                 frame = alternatives.pop(0)
         no_content = no_content and original_unusable
-        if not selection_retry and not no_content:
+        if not cited_frame and not selection_retry and not no_content:
             stitched = illustration_stitching.stitched_sources(job, evidence, observation, reference_path)
             for index, frame in enumerate(stitched[:2], 1):
                 illustration_stitching.validate_stitched_source(job, evidence, frame[1], frame[0])

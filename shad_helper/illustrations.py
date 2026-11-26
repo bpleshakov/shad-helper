@@ -113,11 +113,16 @@ def materialize_illustrations(job: Path, items: list[dict], *,
 
 def resolve_illustration(job: Path, evidence: dict, identifier: str) -> Path:
     """Resolve only declared PNGs whose contents agree with the evidence and manifest."""
-    import pymupdf
-
     observation = illustration_index(evidence).get(identifier)
     if observation is None:
         raise ValueError(f"Unknown illustration ID: {identifier}")
+    return resolve_source_asset(job, observation)
+
+
+def resolve_source_asset(job, observation):
+    import pymupdf
+
+    identifier = observation["id"]
     job = Path(job).resolve()
     root = job / "illustrations"
     try:

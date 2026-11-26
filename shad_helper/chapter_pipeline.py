@@ -23,7 +23,7 @@ from .illustration_verification import (
     reconcile_illustrations,
     recover_later,
 )
-from .illustrations import chapter_assets, illustration_index
+from .illustrations import chapter_assets
 from .jobs import (
     VIDEO_EVIDENCE_VERSION,
     NoteOrder,
@@ -351,7 +351,7 @@ class ChapterPipeline:
         primary = notes.publish_notes(self.job, self.outline, result, self.order)
         self.completed.add(self.order)
         if logical is not None:
-            secondary = logical.publish(full, result)
+            secondary = logical.publish(full, result, state.matches.get("replacements"))
             if secondary.name == "handoff":
                 return secondary
             self.completed.add(logical.order)
@@ -416,7 +416,7 @@ class ChapterNotes:
             matcher = figure_matcher(self.job, evidence, self.matches.get("examples", []))
             part = draft
             retry = False
-            if illustration_index(notes.chapter_context(evidence, draft["chapters"][0])):
+            if notes.chapter_has_figures(evidence, draft["chapters"][0]):
                 notes_phase("verifying illustrations")
                 part, retry = finalize_illustrations(draft, evidence, self.job,
                     folder / f"attempt-{attempt + 1:02d}", self.client, previous=previous,
@@ -438,8 +438,7 @@ class ChapterNotes:
         # Unillustrated drafts already passed their isolated compile during generation.
         before = {ch["id"]: ch for ch in previous[0]["chapters"]} if previous else {}
         for chapter in self.result["chapters"]:
-            if (chapter != before.get(chapter["id"]) and
-                    illustration_index(notes.chapter_context(evidence, chapter))):
+            if chapter != before.get(chapter["id"]) and notes.chapter_has_figures(evidence, chapter):
                 validate_chapter_latex(dict(self.result, chapters=[chapter]), evidence,
                                        folder / "latex-check" / chapter["id"], asset_job=self.job,
                                        order=self.drafts.order)

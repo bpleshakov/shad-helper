@@ -56,9 +56,11 @@ def drawing_inputs(job, evidence, block, observations, aliases):
             break
         construction.append(view)
     frame_time = primary["timestamp"]
+    crop_verdict = {}
     if block.get("illustration_crop_id"):
-        frame = read_json(source.with_name("crop.json")).get("frame", {})
-        frame_time = frame.get("timestamp", frame_time)
+        crop = read_json(source.with_name("crop.json"))
+        frame_time = crop.get("frame", {}).get("timestamp", frame_time)
+        crop_verdict = crop.get("verification", {}).get("result", {})
     intervals = [(construction[0]["timestamp"], construction[-1]["timestamp"]),
                  (min(primary["timestamp"], frame_time), max(primary["timestamp"], frame_time))]
     transcript = [segment for segment in sorted(evidence.get("segments", []), key=lambda s: s["start"])
@@ -78,11 +80,13 @@ def drawing_inputs(job, evidence, block, observations, aliases):
                   for item in distinct)
     context = {"caption": block.get("caption", ""), "explanation": block["content"],
                "drawing": primary["description"], "transcript": transcript}
+    if crop_verdict.get("verdict") == "fail":
+        context["source_marks_to_omit"] = crop_verdict["reason"]
     return context, images
 
 
 @request_operation("illustration_generation")
-def drawing_candidate(job, block, client, context, images, check_schema, archive, *, rejected=None):
+def drawing_candidate(job, block, client, context, images, check_schema, archive, *, check_instructions, rejected=None):
     instructions = DRAWING_INSTRUCTIONS
     if rejected is not None:
         previous_image, verdict = rejected
@@ -95,7 +99,7 @@ def drawing_candidate(job, block, client, context, images, check_schema, archive
               "instructions": drawing_instructions(instructions, images),
               "context": context, "images": [{"label": label, "file": str(path.relative_to(Path(job).resolve())),
                                               "sha256": sha256_file(path)} for label, path in images],
-              "verification": DRAWING_CHECK, "schema": check_schema}
+              "verification": check_instructions, "schema": check_schema}
     key = fingerprint(inputs)
     cache = _confined(Path(job).resolve(), Path("illustration-verification/generated") / key)
     write_json(archive / "generation.json", {"request_id": key})

@@ -490,6 +490,10 @@ issue; the notes contain no manual-recovery placeholders or dangling figure refe
 A final comparison retrieves up to three plausible earlier figures by source, topic and description, including
 nonconsecutive figures and differently worded topics. It consolidates verified duplicates,
 preferring a complete view over an unfinished drawing or partially visible plot.
+When a board view repeats several drawings, the verifier can check them against
+the finished figures together before requesting another drawing. If the set covers
+every panel and its relationships, both editions use those figures. Coverage stores
+the main figure in `block_id` and the other contributors in `additional_block_ids`.
 Distinct teaching stages remain separate; uncertain matches retain both figures.
 Selected figures are cropped again from their native frames: include the complete
 drawing, axes, labels and legend, excluding surrounding notes, code and people.

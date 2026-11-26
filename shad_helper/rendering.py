@@ -483,7 +483,7 @@ def write_project(job: Path, notes: dict, *, asset_job: Path | None = None,
                         source = resolve_generated_image(asset_job or job, evidence, block)
                         relative = f"figures/generated-{block_id}.png"
                     else:
-                        source = resolve_crop(asset_job or job, evidence, illustration_id, crop_id)
+                        source = resolve_crop(asset_job or job, evidence, illustration_id, crop_id, for_screenshot=True)
                         relative = f"figures/illustration-{block_id if crop_id else illustration_id}.png"
                 except (OSError, ValueError) as error:
                     raise RenderError(f"Cannot resolve illustration {illustration_id}: {error}") from error

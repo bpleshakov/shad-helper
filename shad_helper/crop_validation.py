@@ -109,6 +109,14 @@ def valid_crop_verdict(value, *, classify=False) -> bool:
                  else bool(value["defects"])))
 
 
+def usable_for_redraw(verdict):
+    """A strict screenshot check can establish the drawing even when its margins contain other material."""
+    return (verdict.get("source_kind") == "drawn" and verdict["verdict"] == "fail"
+            and verdict["checks"] == {"identity": "pass", "completeness": "pass",
+                                      "readability": "pass", "cleanliness": "fail"}
+            and set(verdict["defects"]) == {"unrelated_content"})
+
+
 def crop_warnings(pixels, box: list[int], frame_size: list[int]) -> list[str]:
     """Bounded pixel samples flag suspicious geometry without rejecting a crop."""
     width, height = pixels.width, pixels.height

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .chapter_progress import notes_phase, retry_delay
 from .jobs import (
+    VIDEO_EVIDENCE_VERSION,
     NoteOrder,
     check_job,
     checkpoint,
@@ -289,15 +290,30 @@ def chapter_context(evidence: dict, chapter: dict, overlap: float | None = None)
     return context
 
 
+def chapter_has_figures(evidence, chapter):
+    from .illustrations import illustration_index
+
+    return (any(b.get("illustration_id") for b in chapter["blocks"])
+            or bool(illustration_index(chapter_context(evidence, chapter))))
+
+
 def _prior_illustrations(previous: list[dict], evidence: dict) -> list[dict]:
     from .illustrations import illustration_index
 
     sources = illustration_index(evidence)
+    frames = {v["id"]: v for v in evidence.get("visuals", [])}
     chapters = [chapter for part in previous for chapter in part["chapters"]]
-    return [{"block_id": block["id"], "caption": block["caption"],
-             "source": sources[block["illustration_id"]]}
-            for chapter in chapters for block in chapter["blocks"]
-            if block.get("illustration_id") in sources]
+    prior = []
+    for chapter in chapters:
+        for block in chapter["blocks"]:
+            identifier = block.get("illustration_id")
+            source = sources.get(identifier)
+            if source is None and identifier in frames and block.get("illustration_crop_id"):
+                source = {"id": identifier, "visual_id": identifier, "timestamp": frames[identifier]["timestamp"],
+                          "description": block["caption"] or block["content"]}
+            if source is not None:
+                prior.append({"block_id": block["id"], "caption": block["caption"], "source": source})
+    return prior
 
 
 def _context_illustrations(context: dict) -> dict:
@@ -310,7 +326,7 @@ def _context_illustrations(context: dict) -> dict:
     return {**visible, **{item["source"]["id"]: item["source"]
                          for item in context.get("prior_illustrations", [])
                          if item["source"]["id"] in visible
-                         or item["source"]["image_sha256"] in hashes}}
+                         or item["source"].get("image_sha256") in hashes}}
 
 
 def _chapter_images(job: Path, evidence: dict, context: dict) -> list[tuple[str, Path]]:
@@ -321,7 +337,8 @@ def _chapter_images(job: Path, evidence: dict, context: dict) -> list[tuple[str,
     if "shared_figures" in context:
         return [("FIGURE " + b["id"], resolve_generated_image(job, evidence, b)
                  if b["generated_image_id"] else
-                 resolve_crop(job, evidence, b["illustration_id"], b["illustration_crop_id"]))
+                 resolve_crop(job, evidence, b["illustration_id"], b["illustration_crop_id"],
+                              for_screenshot=b["kind"] == "screenshot"))
                 for b in context["shared_figures"] if b["in_chapter"] and b["illustration_id"]]
     grouped = {}
     sources = _context_illustrations(context)
@@ -382,8 +399,9 @@ def _export_images(job: Path, evidence: dict, context: dict, folder: Path) -> No
 
 
 def _validate_illustration_coverage(notes: dict, evidence: dict, previous: list[dict], *,
-                                    finalized: bool = False) -> None:
+                                    finalized: bool = False, cited_drawings=None) -> None:
     from .illustrations import illustration_index
+    from .schemas import coverage_blocks
 
     preceding = list(previous)
     final_targets = {block["id"] for chapter in notes["chapters"]
@@ -393,6 +411,8 @@ def _validate_illustration_coverage(notes: dict, evidence: dict, previous: list[
     for chapter in sorted(notes["chapters"], key=lambda item: item["start"]):
         context = chapter_context(evidence, chapter)
         sources = illustration_index(context)
+        frames = ({v["id"] for v in context["visuals"]}
+                  if evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION else set())
         prior = _prior_illustrations(preceding, evidence)
         targets = {item["block_id"] for item in prior}
         if finalized:
@@ -400,6 +420,12 @@ def _validate_illustration_coverage(notes: dict, evidence: dict, previous: list[
         for block in chapter["blocks"]:
             source_id = block.get("illustration_id", "")
             if source_id:
+                if (source_id in frames and source_id in block["evidence_ids"]
+                        and block["kind"] in {"screenshot", "illustration"} and block["illustration_crop_id"]):
+                    if cited_drawings is not None:
+                        cited_drawings[block["id"]] = [source_id]
+                    targets.add(block["id"])
+                    continue
                 if source_id not in sources or source_id not in block["evidence_ids"]:
                     raise ValueError(f"Invalid illustration source in {block['id']}")
                 source = sources[source_id]
@@ -413,15 +439,20 @@ def _validate_illustration_coverage(notes: dict, evidence: dict, previous: list[
                             block["content"] = block["caption"] or source["description"]
                         block.update(kind="screenshot", generated_image_id="", illustration_crop_id="")
                 targets.add(block["id"])
-            elif sources and block["kind"] == "diagram":
-                raise ValueError("Video drawings require an illustration source for verification")
+            elif block["kind"] in {"diagram", "illustration", "screenshot"}:
+                cited = [i for i in block["evidence_ids"] if i in frames]
+                if cited and cited_drawings is not None:
+                    cited_drawings[block["id"]] = cited
+                    targets.add(block["id"])
+                elif sources:
+                    raise ValueError("Video drawings require an illustration source for verification")
         coverage = chapter.get("illustration_coverage", [])
         covered = [item["illustration_id"] for item in coverage]
         required = context.get("required_illustration_ids", [])
         if len(covered) != len(set(covered)) or set(covered) != set(required):
             raise ValueError(f"Incomplete illustration coverage in {chapter['id']}; "
                              f"required: {required}")
-        if any(item["block_id"] and item["block_id"] not in targets for item in coverage):
+        if any(key not in targets for item in coverage for key in coverage_blocks(item)):
             raise ValueError("Illustration coverage must reference an accepted illustration block"
                              if finalized else "Illustration coverage must reference a current or prior illustration block")
         excluded = {item["illustration_id"] for item in coverage if item["exclusion_reason"]}
@@ -451,15 +482,23 @@ def _validate_figure_refs(notes: dict, previous: list[dict], *, finalized: bool)
                 raise ValueError(f"Invalid figure references in {block['id']}")
 
 
+def _cited_frame_context(evidence):
+    if evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION:
+        return {"cited_frames": {v["id"] for v in evidence["visuals"]}}
+    return None
+
+
 def validate_notes(value: dict, evidence: dict, resolutions: dict | None = None, *,
-                   previous: list[dict] | None = None, finalized: bool = False) -> dict:
+                   previous: list[dict] | None = None, finalized: bool = False, cited_drawings=None) -> dict:
     from .schemas import LectureNotes
 
-    notes = LectureNotes.model_validate(value).model_dump()
+    context = _cited_frame_context(evidence) if cited_drawings is not None else None
+    notes = LectureNotes.model_validate(value, context=context).model_dump()
     notes = _validate_evidence(notes, evidence, resolutions)
-    _validate_illustration_coverage(notes, evidence, previous or [], finalized=finalized)
+    _validate_illustration_coverage(notes, evidence, previous or [], finalized=finalized,
+                                    cited_drawings=cited_drawings)
     _validate_figure_refs(notes, previous or [], finalized=finalized)
-    return LectureNotes.model_validate(notes).model_dump()
+    return LectureNotes.model_validate(notes, context=context).model_dump()
 
 
 def _validate_evidence(notes: dict, evidence: dict, resolutions: dict | None = None) -> dict:
@@ -575,11 +614,16 @@ def export_handoff(job: Path, evidence: dict, outline: dict, *, contexts: dict |
     return folder
 
 
+class UnverifiedCitedDrawing(ValueError):
+    """The draft can be retried with a different cited view of the same drawing."""
+
+
 def _validate_chapter_reply(reply: dict, evidence: dict, chapter: dict,
                             resolutions: dict | None = None, *,
-                            previous: list[dict] | None = None, figure_refs=None) -> dict:
+                            previous: list[dict] | None = None, figure_refs=None, recovery=None) -> dict:
+    cited_drawings = {} if recovery is not None else None
     if figure_refs is None:
-        notes = validate_notes(reply, evidence, resolutions, previous=previous)
+        notes = validate_notes(reply, evidence, resolutions, previous=previous, cited_drawings=cited_drawings)
     else:
         from .schemas import FIGURE_KINDS, LectureNotes
 
@@ -595,13 +639,45 @@ def _validate_chapter_reply(reply: dict, evidence: dict, chapter: dict,
             or abs(chapters[0]["start"] - chapter["start"]) > 0.01
             or abs(chapters[0]["end"] - chapter["end"]) > 0.01):
         raise ValueError(f"Response must contain exactly chapter {chapter['id']} with its timestamps")
+    if cited_drawings:
+        from .illustration_crops import refine_crop
+
+        job, client, folder = recovery
+        for block in chapters[0]["blocks"]:
+            if block["id"] not in cited_drawings:
+                continue
+            failures = []
+            selected = None
+            for index, identifier in enumerate(dict.fromkeys(cited_drawings[block["id"]]), 1):
+                candidate = dict(block, kind="illustration", illustration_id=identifier)
+                archive = folder / "cited-drawings" / block["id"] / f"frame-{index:02d}"
+                crop_id, _, reason, _ = refine_crop(job, evidence, candidate, client, archive)
+                if not crop_id:
+                    failures.append(f"{identifier}: {reason}")
+                    continue
+                verdict = read_json(job / "illustration-crops" / crop_id / "crop.json")["verification"]["result"]
+                # Retain the first usable drawing source while looking for a publishable view.
+                if selected is None or verdict["verdict"] == "pass":
+                    selected = identifier, crop_id, verdict["source_kind"]
+                if verdict["verdict"] == "pass":
+                    break
+            if selected is None:
+                raise UnverifiedCitedDrawing(f"Cannot verify drawing {block['id']} in its cited frames: "
+                                            + " / ".join(failures))
+            identifier, crop_id, source_kind = selected
+            if block["kind"] == "diagram":
+                block["content"] = block["caption"] or "Рисунок из лекции"
+            block.update(kind="illustration" if source_kind == "drawn" else "screenshot",
+                         illustration_id=identifier, illustration_crop_id=crop_id, generated_image_id="")
+        return validate_notes(notes, evidence, resolutions, previous=previous)
     return notes
 
 
 @request_operation("drafting")
 def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
                       resolutions: dict, requests: Path, *, job: Path | None = None,
-                      previous: list[dict] | None = None, order=NoteOrder.CHRONOLOGICAL) -> dict:
+                      previous: list[dict] | None = None, order=NoteOrder.CHRONOLOGICAL,
+                      drawing_feedback: str = "") -> dict:
     from .auth import PlanAccessError
     from .openai_client import ResponseError
     from .rendering import LatexCompilationError, RenderError, validate_chapter_latex
@@ -609,9 +685,14 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
 
     schema = LectureNotes.model_json_schema()
     context = json.loads(text)
-    instructions = _instructions(order, context)
     images = _chapter_images(job, evidence, context) if job is not None else []
     for attempt in range(4):
+        instructions = _instructions(order, context)
+        if drawing_feedback:
+            text = json.dumps({**context, "cited_drawing_feedback": drawing_feedback}, ensure_ascii=False)
+            instructions += ("\nСохрани учебный рисунок и ссылки на него. Учитывай cited_drawing_feedback. "
+                             "По visual-записям главы укажи в evidence_ids другие доступные кадры "
+                             "того же рисунка и этапа, где он виден целиком.")
         folder = requests / f"attempt-{attempt + 1:02d}"
         write_json(folder / "call.json", {"instructions": instructions, "text": text,
                                          "schema": schema, "model": client.model})
@@ -625,7 +706,8 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
             figure_refs = ({b["id"] for b in context["shared_figures"]} | set(context["pending_illustrations"])
                            if "shared_figures" in context else None)
             result = _validate_chapter_reply(reply, evidence, chapter, resolutions, previous=previous,
-                                             figure_refs=figure_refs)
+                                             figure_refs=figure_refs,
+                                             recovery=(job, client, folder) if job is not None else None)
             sources = _context_illustrations(context)
             for block in result["chapters"][0]["blocks"]:
                 source = sources.get(block["illustration_id"])
@@ -633,13 +715,15 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
                     if block["kind"] == "diagram":
                         block["content"] = block["caption"] or source["description"]
                     block["kind"] = "illustration"
-            if not sources:
+            if not sources and not any(b["illustration_id"] for b in result["chapters"][0]["blocks"]):
                 validate_chapter_latex(result, evidence, folder / "latex-check", order=order)
             write_json(folder / "status.json", {"status": "success"})
             return result
         except (PlanAccessError, ResponseError, ValueError, RenderError) as exc:
             status = {"status": "failed", "error_type": type(exc).__name__}
-            if isinstance(exc, RenderError):
+            if isinstance(exc, UnverifiedCitedDrawing):
+                drawing_feedback = status["error"] = str(exc)
+            elif isinstance(exc, RenderError):
                 status["error"] = str(exc)
             else:
                 status["error_code"] = getattr(exc, "code", None)
@@ -675,7 +759,6 @@ def _merge_chapters(parts: list[dict], outline: dict, evidence: dict,
 def _finalize_notes(notes: dict, evidence: dict, job: Path, folder: Path, client,
                     resolutions: dict, order=NoteOrder.CHRONOLOGICAL) -> dict:
     from .illustration_verification import finalize_illustrations
-    from .illustrations import illustration_index
     from .rendering import validate_chapter_latex
 
     # Later chapters may contain the complete version of an earlier observation.
@@ -688,7 +771,7 @@ def _finalize_notes(notes: dict, evidence: dict, job: Path, folder: Path, client
     write_json(folder / "status.json", {"attempts": attempt + 1, "retry_needed": retry_needed})
     result = validate_notes(result, evidence, resolutions, finalized=True)
     for chapter in result["chapters"]:
-        if not illustration_index(chapter_context(evidence, chapter)):
+        if not chapter_has_figures(evidence, chapter):
             continue
         part = dict(result, chapters=[chapter])
 
@@ -841,6 +924,22 @@ def clear_handoff(handoff):
         (handoff / name).unlink(missing_ok=True)
 
 
+def _cached_drawing_needs_recovery(job, evidence, blocks, frames):
+    from .illustration_crops import resolve_crop
+
+    for block in blocks:
+        source = block.get("illustration_id")
+        if not source and block["kind"] == "diagram" and frames.intersection(block["evidence_ids"]):
+            return True
+        if source in frames:
+            try:
+                resolve_crop(job, evidence, source, block.get("illustration_crop_id", ""),
+                             for_screenshot=block["kind"] == "screenshot")
+            except (OSError, ValueError):
+                return True
+    return False
+
+
 class ChapterDrafts:
     def __init__(self, job, outline, client, resolutions, contexts, order=NoteOrder.CHRONOLOGICAL):
         self.job = job
@@ -866,8 +965,10 @@ class ChapterDrafts:
         context = chapter_context(evidence, chapter)
         if shared is not None:
             shared.prepare_context(context)
-        elif illustration_index(context):
-            context["prior_illustrations"] = _prior_illustrations(previous, evidence)
+        else:
+            prior = _prior_illustrations(previous, evidence)
+            if illustration_index(context) or any("image_sha256" not in item["source"] for item in prior):
+                context["prior_illustrations"] = prior
         topics = list(self.topics.values())
         reason = _chapter_budget_error(context, outline, self.glossary, topics,
                                       job=job, evidence=evidence, order=self.order)
@@ -882,16 +983,35 @@ class ChapterDrafts:
         _export_images(job, evidence, context, inputs)
         requests = handoff / "requests" / chapter["id"]
         stage = "notes_candidates" if _context_illustrations(context) else "notes"
+        key = f"{stage}/{chapter['id']}"
+        signature_inputs = {
+            "context": context, "prompt": text, "instructions": instructions,
+            "model": client.model, "reasoning_effort": DEFAULT_REASONING_EFFORT,
+            "latex_validation": 1, "illustration_policy": 2,
+            "images": [{"label": label, "sha256": sha256_file(path)}
+                       for label, path in _chapter_images(job, evidence, context)],
+            "schema": LectureNotes.model_json_schema()}
+
+        def generate(drawing_feedback=""):
+            return _generate_chapter(client, text, evidence, chapter, self.resolutions,
+                                     requests, job=job, previous=previous, order=self.order,
+                                     drawing_feedback=drawing_feedback)
+
         try:
-            part = checkpoint(self.workspace, f"{stage}/{chapter['id']}", {
-                "context": context, "prompt": text, "instructions": instructions,
-                "model": client.model, "reasoning_effort": DEFAULT_REASONING_EFFORT,
-                "latex_validation": 1, "illustration_policy": 2,
-                "images": [{"label": label, "sha256": sha256_file(path)}
-                           for label, path in _chapter_images(job, evidence, context)],
-                "schema": LectureNotes.model_json_schema()},
-                lambda: _generate_chapter(client, text, evidence, chapter, self.resolutions,
-                                          requests, job=job, previous=previous, order=self.order))
+            part = checkpoint(self.workspace, key, signature_inputs, generate)
+            if not requests.exists() and shared is None and evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION:
+                frames = {v["id"] for v in context["visuals"]}
+                if _cached_drawing_needs_recovery(job, evidence, part["chapters"][0]["blocks"], frames):
+                    try:
+                        repaired = _validate_chapter_reply(part, evidence, chapter, self.resolutions, previous=previous,
+                            recovery=(job, client, handoff / "verification" / chapter["id"]))
+                    except UnverifiedCitedDrawing as error:
+                        repaired = generate(str(error))
+                    path = self.workspace / "checkpoints" / f"{key}.json"
+                    record = read_json(path)
+                    if record["fingerprint"] == fingerprint(signature_inputs) and record["result"] == part:
+                        write_json(path, dict(record, result=repaired))
+                    part = repaired
         except (PlanAccessError, ResponseError) as exc:
             if getattr(exc, "code", None) != "context_length_exceeded":
                 raise
@@ -957,12 +1077,12 @@ class SharedEditionDrafts(ChapterDrafts):
             if part is not None:
                 self.parts.append(part)
 
-    def publish(self, evidence, canonical):
+    def publish(self, evidence, canonical, replacements=None):
         from .rendering import RenderError
 
         if len(self.parts) < len(self.outline["chapters"]) and not self.failure:
             self.advance(evidence, canonical, math.inf)
-        shared = SharedFigures(canonical, evidence)
+        shared = SharedFigures(canonical, evidence, replacements)
         if not self.failure:
             try:
                 result = _merge_chapters(self.parts, self.outline, evidence, self.resolutions,
@@ -995,7 +1115,7 @@ def _draft_editions(job, evidence, outline, client, contexts, resolutions):
         position += 1
     canonical = validate_notes(primary.result, evidence, resolutions, finalized=True)
     result = publish_notes(job, outline, canonical)
-    secondary = logical.publish(evidence, canonical)
+    secondary = logical.publish(evidence, canonical, primary.matches.get("replacements"))
     return secondary if secondary.name == "handoff" else result
 
 
@@ -1011,7 +1131,13 @@ def published_figures(job, evidence, order):
     manifest = order.project(job, existing=True) / "project.json"
     if (manifest.is_file() and (workspace / "notes.json").is_file()
             and read_json(manifest).get("evidence_fingerprint") == fingerprint(evidence)):
-        return validate_notes(read_json(workspace / "notes.json"), evidence, finalized=True)
+        published = validate_notes(read_json(workspace / "notes.json"), evidence, finalized=True)
+        if evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION:
+            frames = {visual["id"] for visual in evidence["visuals"]}
+            if any(_cached_drawing_needs_recovery(job, evidence, ch["blocks"], frames)
+                   for ch in published["chapters"]):
+                return None
+        return published
     return None
 
 
@@ -1019,7 +1145,8 @@ def _import_with_shared_figures(job, evidence, incoming, order, shared, resoluti
     from .schemas import LectureNotes
 
     outline, complete, replies = incoming
-    parts = [LectureNotes.model_validate(reply).model_dump() for reply in replies]
+    context = _cited_frame_context(evidence)
+    parts = [LectureNotes.model_validate(reply, context=context).model_dump() for reply in replies]
     if complete:
         source = parts[0]
         chapters = source["chapters"]
@@ -1137,14 +1264,16 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
         if shared is not None:
             return _import_with_shared_figures(job, evidence, incoming, order, shared, resolutions)
         if complete_import:
-            notes = validate_notes(replies[0], evidence, resolutions, finalized=True)
+            notes = validate_notes(replies[0], evidence, resolutions, finalized=True, cited_drawings={})
             imported_outline = {"title": notes["title"], "chapters": [
                 {key: c[key] for key in ("id", "title", "start", "end")}
                 for c in notes["chapters"]], "glossary": notes["glossary"]}
             validate_outline(imported_outline, evidence)
             outline = imported_outline
             replies = [{**notes, "chapters": [chapter]} for chapter in notes["chapters"]]
-        if client is None and any(block.get("illustration_id")
+        video = evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION
+        if client is None and any(block.get("illustration_id") or video and block.get("kind") in
+                                  {"diagram", "illustration", "screenshot"}
                                   for reply in replies for chapter in reply["chapters"]
                                   for block in chapter["blocks"]):
             from .openai_client import PlanClient
@@ -1158,14 +1287,15 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
             # Validate references against the original imported candidates before
             # verification can unpublish a figure shared by multiple chapters.
             available = parts + replies[index + 1:] if complete_import else parts
-            part = _validate_chapter_reply(reply, evidence, chapter, resolutions, previous=available)
+            part = _validate_chapter_reply(reply, evidence, chapter, resolutions, previous=available,
+                                           recovery=(job, client, handoff / "verification" / chapter["id"]))
             context = chapter_context(evidence, chapter)
             if illustration_index(context):
                 context["prior_illustrations"] = _prior_illustrations(parts, evidence)
                 contexts[chapter["id"]] = _model_context(context, outline, outline["glossary"])
             parts.append(part)
         notes = _merge_chapters(parts, outline, evidence, resolutions)
-        if illustration_index(evidence):
+        if any(chapter_has_figures(evidence, ch) for ch in notes["chapters"]):
             notes = _finalize_notes(notes, evidence, job, handoff / "verification",
                                     client, resolutions, order)
         export_handoff(job, evidence, outline, contexts=contexts, order=order)
@@ -1193,7 +1323,7 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
                 parts.append(part)
                 position += 1
             notes = _merge_chapters(parts, outline, evidence, resolutions)
-            if illustration_index(evidence):
+            if any(chapter_has_figures(evidence, ch) for ch in notes["chapters"]):
                 notes = _finalize_notes(notes, evidence, job, handoff / "verification",
                                         client, resolutions, order)
         except (PlanAccessError, ResponseError, ValueError, RenderError) as exc:

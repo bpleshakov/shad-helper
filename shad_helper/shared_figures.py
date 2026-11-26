@@ -4,12 +4,13 @@ from copy import deepcopy
 
 from .illustrations import illustration_index
 from .jobs import evidence_index
-from .schemas import FIGURE_KINDS
+from .schemas import FIGURE_KINDS, coverage_blocks, replacement_blocks
 
 
 class SharedFigures:
-    def __init__(self, notes, evidence):
+    def __init__(self, notes, evidence, replacements=None):
         self.figures, self.anchors, self.coverage = {}, {}, {}
+        self.replacements = replacements or {}
         self.issues = notes["issues"]
         observations = illustration_index(evidence)
         self.pending = {}
@@ -39,7 +40,8 @@ class SharedFigures:
 
     def catalog(self, context):
         keys = set(self.owned(context["chapter"]))
-        keys.update(self.coverage[i]["block_id"] for i in context.get("required_illustration_ids", []))
+        keys.update(key for i in context.get("required_illustration_ids", [])
+                    for key in coverage_blocks(self.coverage[i]))
         catalog = []
         for key, block in self.figures.items():
             if key in keys or self.anchors[key] < context["chapter"]["start"]:
@@ -62,14 +64,16 @@ class SharedFigures:
         result = deepcopy(notes)
         first_topics = {}
         local_evidence = {}
-        imported_sources = {b["id"]: b["illustration_id"] for c in result["chapters"]
-                            for b in c["blocks"] if b["kind"] in FIGURE_KINDS}
+        imported_figures = [b for c in result["chapters"] for b in c["blocks"] if b["kind"] in FIGURE_KINDS]
         for chapter in result["chapters"]:
             context = contexts[chapter["id"]]
             sources = {b["id"]: b["illustration_id"] for b in context["shared_figures"]}
             sources.update({i: i for i in context.get("pending_illustrations", {})})
-            # Imported drafts can contain their own figure IDs.
-            sources.update(imported_sources)
+            # A source-less imported diagram may already cite the frame recovered by the primary edition.
+            for figure in imported_figures:
+                key, source = figure["id"], figure["illustration_id"]
+                if source or sources.get(key) not in figure["evidence_ids"]:
+                    sources[key] = source
             chapter["blocks"] = [b for b in chapter["blocks"] if b["kind"] not in FIGURE_KINDS]
             local = chapter_context(evidence, chapter)
             local_evidence[chapter["id"]] = evidence_index(local)
@@ -81,10 +85,13 @@ class SharedFigures:
                     # Reconciliation in a later chapter can replace a figure after drafting.
                     if ref not in sources:
                         raise ValueError(f"Unknown shared figure {ref} in {block['id']}")
-                    target = (ref if ref in self.figures and self.figures[ref]["illustration_id"] == sources[ref]
-                              else self.coverage.get(sources[ref], {}).get("block_id"))
-                    if target and target not in refs:
-                        refs.append(target)
+                    if ref in self.figures and self.figures[ref]["illustration_id"] == sources[ref]:
+                        targets = [ref]
+                    elif sources[ref] in self.coverage:
+                        targets = coverage_blocks(self.coverage[sources[ref]])
+                    else:
+                        targets = replacement_blocks(self.replacements.get(ref, []))
+                    refs.extend(key for key in targets if key not in refs)
                 for ref in refs:
                     first_topics.setdefault(ref, block["topic"] or chapter["title"])
                 block["figure_refs"] = refs

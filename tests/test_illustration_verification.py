@@ -13,6 +13,7 @@ from shad_helper.jobs import read_json, sha256_file, write_json
 from shad_helper.openai_client import PlanClient, ResponseError
 from shad_helper.rendering import RenderError
 from shad_helper.schemas import LectureNotes
+from shad_helper.shared_figures import SharedFigures
 
 
 def png(path, shade=220):
@@ -1604,6 +1605,44 @@ def test_reconciliation_remaps_chain_and_keeps_meaningful_caption_for_better_fal
                for item in chapter["illustration_coverage"])
 
 
+@pytest.mark.parametrize("outcome", ["covered", "extra_stage", "offline"])
+def test_verify_panels_before_creating_another_drawing(example, monkeypatch, outcome):
+    job, evidence, notes, _ = three_revisions(example)
+    first, second = notes["chapters"]
+    combined = second["blocks"].pop()
+    source_id = combined["illustration_id"]
+    for visual in evidence["visuals"]:
+        visual["illustrations"][0]["source_kind"] = "drawn"
+    item = second["illustration_coverage"].pop()
+    item["block_id"] = "drawing"
+    chapter = {**second, "blocks": [deepcopy(first["blocks"][0])], "illustration_coverage": [item]}
+    chapter["blocks"][0]["figure_refs"] = ["drawing"]
+    current = dict(notes, chapters=[chapter])
+    raw_crop = verification.resolve_crop
+    monkeypatch.setattr(verification, "refine_crop", lambda *_: ("refined", False, "", False))
+    monkeypatch.setattr(verification, "resolve_crop", lambda job, evidence, identifier, crop_id="", **kw:
+                        raw_crop(job, evidence, identifier, **kw))
+
+    class Panels(Client):
+        def complete(self, instructions, text, schema, *, images):
+            if instructions == verification.PANEL_INSTRUCTIONS:
+                if outcome == "offline":
+                    raise OSError("offline")
+                return {"block_ids": ["drawing", "later"] if outcome == "covered" else [],
+                        "reason": "Сверены обе панели."}
+            return {"verdict": "fail", "reason": "Одной панели недостаточно."}
+
+    retry = verification._finalize_coverage(current, evidence, job, job / "cover", Panels(), [notes], {})
+    assert retry == (outcome == "offline")
+    if outcome == "covered":
+        assert chapter["blocks"] == [dict(first["blocks"][0], figure_refs=["drawing", "later"])]
+        assert item == {"illustration_id": source_id, "block_id": "drawing", "additional_block_ids": ["later"]}
+        assert not (job / "cover/illustration-coverage" / source_id / "accepted-block.json").exists()
+    else:
+        assert item["block_id"] == chapter["blocks"][1]["id"]
+        assert chapter["blocks"][1]["kind"] == "illustration" and "additional_block_ids" not in item
+
+
 @pytest.mark.parametrize("direct", ["distinct", "uncertain", "offline"])
 def test_quicksort_tree_keeps_verified_board_when_lomuto_drops_it(example, direct):
     job, evidence, notes, later = three_revisions(example)
@@ -1657,6 +1696,79 @@ def test_identical_pixels_with_distinct_intended_figures_need_a_verdict(example)
     client = Client({"relation": "distinct", "preferred": "neither", "reason": "Independent panels"})
     accepted, retry = verification.reconcile_illustrations(notes, evidence, job, job / "pairs", client)
     assert accepted == notes and len(client.calls) == 1 and not retry
+
+
+@pytest.mark.parametrize("complete, board_contains_smooth", [(True, True), (False, True), (True, False)])
+def test_separate_figures_can_cover_a_repeated_board_without_losing_a_panel(example, complete, board_contains_smooth):
+    job, evidence, notes, _ = example
+    chapter = notes["chapters"][0]
+    template = chapter["blocks"].pop()
+    evidence.update(schema_version=5, media={"duration": 10}, segments=[], visuals=[])
+    manifest = read_json(job / "illustrations/manifest.json")
+    chapter["illustration_coverage"] = []
+    panels = ["smooth", "corner", "fan", "board"]
+    for index, name in enumerate([*panels, "wide"]):
+        path = png(job / "illustrations" / (name + ".png"), 40 * index)
+        asset = {"path": str(path.relative_to(job)), "sha256": sha256_file(path)}
+        manifest["assets"][name] = asset
+        evidence["visuals"].append({"id": "frame_" + name, "timestamp": 3 + index,
+            "status": "complete", "illustrations": [{"id": name, "source_kind": "drawn",
+            "box": [0, 0, 1, 1], "description": name, "image_sha256": asset["sha256"]}]})
+        if name != "wide":
+            chapter["blocks"].append(dict(template, id=name, caption=name, kind="screenshot",
+                content=name, illustration_id=name, evidence_ids=[name]))
+        chapter["illustration_coverage"].append({"illustration_id": name,
+            "block_id": "corner" if name == "wide" else name, "exclusion_reason": ""})
+    write_json(job / "illustrations/manifest.json", manifest)
+    chapter["blocks"].insert(0, {"id": "prose", "kind": "text", "evidence_ids": ["frame_smooth"],
+                                 "content": "Объяснение.", "figure_refs": ["corner", "board"]})
+
+    class Panels(Client):
+        def complete(self, instructions, text, schema, *, images):
+            self.calls.append(images)
+            context = json.loads(text[text.index("{"):])
+            if "block_ids" in schema["properties"]:
+                candidates = context["figures"]
+                ids = (["smooth", "fan"] if complete and context["observation"]["id"] in
+                       {"wide", "board"} and {"smooth", "fan"} <= candidates.keys() else [])
+                if not complete and context["observation"]["id"] == "wide":
+                    ids = ["fan"]  # Already rejected on its own.
+                return {"block_ids": ids, "reason": "Проверены обе панели и их взаимосвязь."}
+            pair = context["left"]["caption"], context["right"]["caption"]
+            if pair == ("corner", "fan") or (board_contains_smooth and pair == ("smooth", "board")):
+                return {"relation": "right_contains_left", "preferred": "right", "reason": "Полнее."}
+            return {"relation": "distinct", "preferred": "neither", "reason": "Разные рисунки."}
+
+    client = Panels()
+    state = {}
+    archive = job / "pairs"
+    # The fan supersedes the corner in one chapter. The composite appears later.
+    prefix = deepcopy(notes)
+    prefix["chapters"][0]["blocks"].pop()
+    prefix["chapters"][0]["illustration_coverage"].pop(3)
+    prefix["chapters"][0]["blocks"][0]["figure_refs"] = ["corner"]
+    verification.reconcile_illustrations(prefix, evidence, job, archive, client, state=state)
+    result, retry = verification.reconcile_illustrations(
+        notes, evidence, job, archive, client, state=json.loads(json.dumps(state)))
+    assert not retry
+    ch = result["chapters"][0]
+    assert [b["id"] for b in ch["blocks"][1:]] == (["smooth", "fan"] if complete
+                                                    else ["corner", "fan", "board"])
+    if complete:
+        assert set(ch["blocks"][0]["figure_refs"]) == {"smooth", "fan"}
+        for item in ch["illustration_coverage"]:
+            if item["illustration_id"] in {"wide", "board"}:
+                assert [item["block_id"], *item["additional_block_ids"]] == ["smooth", "fan"]
+        calls = len(client.calls)
+        replay, retry = verification.reconcile_illustrations(notes, evidence, job, archive, client)
+        assert replay == result and not retry and len(client.calls) == calls
+        canonical = LectureNotes.model_validate(result).model_dump()
+        shared = SharedFigures(canonical, evidence, read_json(archive / "replacements.json"))
+        logical = LectureNotes.model_validate(notes).model_dump()
+        logical["chapters"][0]["blocks"][0]["figure_refs"] = ["board"]
+        logical = shared.apply(logical, {"c01": {"shared_figures": []}}, evidence)
+        assert logical["chapters"][0]["blocks"][0]["figure_refs"] == ["smooth", "fan"]
+        assert logical["chapters"][0]["illustration_coverage"] == canonical["chapters"][0]["illustration_coverage"]
 
 
 def test_later_chapter_recovers_unpublished_source_prose_and_review(example, monkeypatch):
