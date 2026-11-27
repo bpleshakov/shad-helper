@@ -41,7 +41,7 @@ def _error(points, samples, width, height, shift):
     return (total / count, bad / count, count) if count else (255, 1, 0)
 
 
-def _alignment(reference, other, left, right):
+def _alignment(reference, other, left, right, *, limit=None):
     """Integer translation only; the caller still needs semantic visual verification."""
     points = _points(reference, left, right)
     if len(points) < 200:
@@ -51,7 +51,7 @@ def _alignment(reference, other, left, right):
     static = _error(sampled, samples, other.width, other.height, 0)
     if static[0] <= 8 and static[1] <= 0.08:
         return None  # A changed cursor, or a static frame, adds no source content.
-    limit = reference.height * 3 // 5
+    limit = reference.height * 3 // 5 if limit is None else limit
     ranked = sorted((_error(sampled, samples, other.width, other.height, shift)[0], shift)
                     for shift in range(-limit, limit + 1) if abs(shift) >= 20)
     score, shift = ranked[0]
@@ -91,6 +91,23 @@ def _assemble(reference, other, viewport, shift):
     assembled.copy(other, pymupdf.IRect(extension))
     assembled.set_origin(0, 0)
     return assembled
+
+
+def recovered_scroll(reference, sample, box):
+    """Join one newly decoded scroll view only when the native overlap establishes its offset."""
+    if ((reference.width, reference.height, reference.n) != (sample.width, sample.height, sample.n)
+            or reference.n != 3):
+        return None
+    left, right = math.floor(box[0] * reference.width), math.ceil(box[2] * reference.width)
+    if right - left < 128 or reference.height < 128:
+        return None
+    alignment = _alignment(reference, sample, left, right, limit=3 * reference.height // 4)
+    if alignment is None:
+        return None
+    shift, metrics = alignment
+    viewport = [left, 0, right, reference.height]
+    return _assemble(reference, sample, viewport, shift), {
+        "viewport": viewport, "translation_y": shift, "alignment": metrics}
 
 
 def validate_stitched_source(job: Path, evidence: dict, metadata: dict, path: Path) -> None:

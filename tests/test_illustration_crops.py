@@ -1,6 +1,7 @@
 import json
 import random
 import shutil
+import subprocess
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -8,7 +9,15 @@ import httpx
 import pymupdf
 import pytest
 
-from shad_helper import crop_validation, illustration_crops, illustration_stitching
+from shad_helper import (
+    crop_validation,
+    illustration_crops,
+    illustration_recovery,
+    illustration_replies,
+    illustration_stitching,
+    notes,
+    video,
+)
 from shad_helper.illustration_crops import refine_crop, resolve_crop
 from shad_helper.jobs import fingerprint, read_json, sha256_file, write_json
 from shad_helper.openai_client import PlanClient
@@ -159,6 +168,9 @@ def test_unusable_fragment_is_explicit_and_preserves_source_for_later_recheck(ex
     assert not list((example[0] / "illustration-crops").glob("*/crop.json"))
     assert read_json(example[0] / "archive/attempt-01/status.json")["status"] == "unusable"
     model.complete.return_value = client().complete.return_value
+    assert run(example, model) == (crop_id, retry, detail, unusable)
+    assert model.complete.call_count == 1
+    example[2]["caption"] = "Другой рисунок на том же экране"
     assert run(example, model)[0]
     assert model.complete.call_count == 3
 
@@ -346,7 +358,8 @@ def test_exhausted_repairs_keep_source_without_publishing_wrong_crop(example):
     model.complete.side_effect = [model.complete.return_value, verdict("identity", "wrong_figure")] * 3
     crop_id, retry, reason, unusable = run(example, model)
     assert crop_id == "" and not retry and reason and not unusable
-    assert model.complete.call_count == 6
+    assert model.complete.call_count == 3
+    assert read_json(example[0] / "archive/attempt-01/repair-02/verification/call.json")["reused"]
     assert not list((example[0] / "illustration-crops").glob("*/crop.json"))
     assert resolve_crop(example[0], example[1], "v01_ill01") == example[4]
     assert read_json(example[0] / "archive/attempt-01/status.json")["repairs"] == 2
@@ -360,6 +373,17 @@ def test_no_supported_repair_stops_and_never_caches_acceptance(example, status):
     assert run(example, model)[0:2] == ("", False)
     assert model.complete.call_count == 2
     assert not list((example[0] / "illustration-crops").glob("*/crop.json"))
+
+
+def test_fail_with_an_uncertain_individual_check_is_rechecked(example):
+    model = client()
+    first = verdict("cleanliness", "unrelated_content", "none")
+    first["checks"]["identity"] = "uncertain"
+    model.complete.side_effect = [model.complete.return_value, first, verdict()]
+    assert run(example, model)[0:2] == ("", False)
+    assert run(example, model)[0]
+    assert model.complete.call_count == 3
+    assert model.complete.call_args.args[2] == crop_validation.CROP_VERIFICATION_SCHEMA
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("offline"), {"verdict": "pass"},
@@ -383,6 +407,75 @@ def add_frame(example, identifier, timestamp, shade=150, size=(140, 90)):
     return path
 
 
+@pytest.mark.parametrize("resume_from", ["checkpoint", "old-handoff", "missing-checkpoint"])
+def test_interrupted_crop_reuses_ranking_and_resends_uncertain_and_incomplete_posts(example, monkeypatch, resume_from):
+    job = example[0]
+    add_frame(example, "v02", 8)
+    uncertain = {"status": "uncertain", "box": [0, 0, 0, 0], "reason": "Верх обрезан."}
+    ranking = {"ranked_frame_ids": ["v01", "v02"], "reason": "Тот же график."}
+    replies = iter([ranking, uncertain, None, uncertain, client().complete.return_value, verdict()])
+    posts = []
+
+    def handle(request):
+        posts.append(request.content)
+        reply = next(replies)
+        if reply is None:
+            return httpx.Response(200, text="data: [DONE]\n\n")
+        event = {"type": "response.completed", "response": {"status": "completed", "output": [
+            {"content": [{"type": "output_text", "text": json.dumps(reply)}]}]}}
+        return httpx.Response(200, text="data: " + json.dumps(event) + "\n\n")
+
+    model = PlanClient(job, api_key="offline", proxy="http://proxy.invalid:8080",
+                       transport=httpx.MockTransport(handle))
+    model._available_models = [model.model]
+    with monkeypatch.context() as old:
+        if resume_from == "old-handoff":
+            def old_archive(path, value):
+                if path.name == "call.json":
+                    value = {k: v for k, v in value.items() if k != "request_sha256"}
+                write_json(path, value)
+            old.setattr(illustration_replies, "write_json", old_archive)
+        assert run(example, model, "handoff/verification/ch011")[0:2] == ("", True)
+    assert len(posts) == 3
+    if resume_from != "checkpoint":
+        shutil.rmtree(job / "checkpoints/illustration-replies")
+    notes.clear_handoff(job, job / "handoff")
+
+    crop_id, retry, _, _ = run(example, model, "handoff/verification/ch011")
+    assert crop_id and not retry and len(posts) == 6
+    assert posts[1:3] == posts[3:5]
+    attempt = job / "handoff/verification/ch011/attempt-01"
+    selection = attempt / "source-selection"
+    assert read_json(selection / "call.json")["reused"]
+    assert read_json(selection / "response.json") == ranking
+    assert not list(selection.glob("http-*"))
+    assert (attempt / "http-001.body.json").read_bytes() == posts[3]
+    assert read_json(attempt / "call.json")["request_sha256"] == sha256_file(attempt / "http-001.body.json")
+
+
+@pytest.mark.parametrize("damage", ["wrong_digest", "invalid_id", "uncertain"])
+def test_replay_revalidates_stored_response_against_request(example, damage):
+    job = example[0]
+    add_frame(example, "v02", 8)
+    model = client()
+    model.complete.return_value = {"status": "uncertain", "box": [0, 0, 0, 0], "reason": "Обрезано."}
+    assert not run(example, model)[0]
+    archive = job / "archive/attempt-01"
+    saved = archive if damage == "uncertain" else archive / "source-selection"
+    digest = read_json(saved / "call.json")["request_sha256"]
+    reply = read_json(saved / "response.json")
+    if damage == "invalid_id":
+        reply["ranked_frame_ids"] = ["absent"]
+    write_json(job / "checkpoints/illustration-replies" / (digest + ".json"), {
+        "response": reply, "fingerprint": fingerprint((digest if damage != "wrong_digest" else "", reply))})
+    model.complete.reset_mock()
+    assert not run(example, model)[0]
+    call = job / "archive/attempt-02" / saved.relative_to(archive) / "call.json"
+    assert not read_json(call).get("reused")
+    assert any(c.args[2] == (illustration_crops.CROP_SCHEMA if damage == "uncertain"
+                             else illustration_crops.SOURCE_SELECTION_SCHEMA) for c in model.complete.call_args_list)
+
+
 @pytest.mark.parametrize("initial", ["cropped", "uncertain"])
 def test_nearby_frame_recovery_verifies_original_identity_and_records_provenance(example, initial):
     job, evidence, _, original, source = example
@@ -403,7 +496,12 @@ def test_nearby_frame_recovery_verifies_original_identity_and_records_provenance
     images = dict(verifier.kwargs["images"])
     assert images["ORIGINAL_FRAME"].read_bytes() == snapshots[original]
     assert images["FULL_FRAME"].read_bytes() == snapshots[alternate]
-    assert json.loads(verifier.args[1])["frame"]["visual_id"] == "v02"
+    context = json.loads(verifier.args[1])
+    assert context["frame"]["visual_id"] == "v02"
+    assert context.get("detail_to_verify") == (first[0]["reason"] if initial == "uncertain" else None)
+    assert (illustration_crops.FOCUSED_CHECK in verifier.args[0]) == (initial == "uncertain")
+    assert "В соседнем кадре рисунок полный." not in verifier.args[1]
+    assert model.complete.call_count == len(first) + 3
     record = read_json(job / "illustration-crops" / crop_id / "crop.json")
     assert record["frame"]["visual_id"] == "v02"
     assert record["frame"]["timestamp"] == 8
@@ -474,7 +572,8 @@ def test_verifier_policy_change_invalidates_previous_pass(example, monkeypatch):
     monkeypatch.setattr(crop_validation, "CROP_VERIFICATION_INSTRUCTIONS",
                         crop_validation.CROP_VERIFICATION_INSTRUCTIONS + "\nRecheck stage.")
     second = run(example, model)[0]
-    assert second and first != second and model.complete.call_count == 4
+    assert second and first != second and model.complete.call_count == 3
+    assert model.complete.call_args.args[0] == crop_validation.CROP_VERIFICATION_INSTRUCTIONS
 
 
 @pytest.mark.parametrize("missing", ["all", "marked-frame.png", "verdict.json"])
@@ -487,7 +586,8 @@ def test_incomplete_verification_archive_is_rebuilt_instead_of_permanent_fallbac
     else:
         (archive / missing).unlink()
     assert run(example, model) == (crop_id, False, "", False)
-    assert model.complete.call_count == 4
+    assert model.complete.call_count == 2
+    assert read_json(archive / "call.json")["reused"]
     assert (archive / "marked-frame.png").is_file()
     assert read_json(archive / "verdict.json") == verdict()
 
@@ -525,6 +625,7 @@ def test_legacy_crop_assets_remain_resolvable_but_are_not_reused_as_verified(exa
     legacy_id = fingerprint(record["inputs"])
     legacy = root.with_name(legacy_id)
     root.rename(legacy)
+    shutil.rmtree(job / "checkpoints/illustration-replies")  # Legacy jobs predate reply checkpoints.
     write_json(legacy / "crop.json", record)
     assert resolve_crop(job, evidence, "v01_ill01", legacy_id).is_file()
     model = client()
@@ -613,7 +714,8 @@ def test_crop_policy_version_invalidates_verified_crop(example, monkeypatch):
     current = run(example, model)[0]
 
     assert previous and current and current != previous
-    assert model.complete.call_count == 4
+    assert model.complete.call_count == 2
+    assert read_json(example[0] / "archive/attempt-02/verification/call.json")["reused"]
     assert resolve_crop(example[0], example[1], "v01_ill01", previous).is_file()
 
 
@@ -674,6 +776,7 @@ def test_previous_policy_crop_reuse_rejects_invalid_or_incomplete_artifacts(exam
         image.set_pixel(0, 0, (0, 0, 0))
         image.save(cache / "crop.png")
     write_json(cache / "crop.json", record)
+    shutil.rmtree(example[0] / "checkpoints/illustration-replies")  # Only the older artifacts exist.
     model = client()
 
     current = run(example, model)[0]
@@ -760,7 +863,8 @@ def test_ranking_outage_preserves_verified_original_and_reruns_ranking_later(exa
         "message"] == "ranking offline"
     recovery = client()
     assert run(example, recovery) == (crop_id, False, "", False)
-    assert recovery.complete.call_count == 3  # did not reuse incomplete ranking success
+    assert recovery.complete.call_count == 1
+    assert recovery.complete.call_args.args[2] == illustration_crops.SOURCE_SELECTION_SCHEMA
     record = read_json(example[0] / "illustration-crops" / crop_id / "crop.json")
     assert record["source_selection_complete"]
 
@@ -771,13 +875,13 @@ def test_original_gets_last_attempt_after_repeated_recrops_of_ranked_alternate(e
     model.complete.side_effect = [
         {"ranked_frame_ids": ["v02"], "reason": "Более чёткий кадр."},
         model.complete.return_value, verdict("completeness", repair="recrop"),
-        model.complete.return_value, verdict("completeness", repair="recrop"),
+        model.complete.return_value,  # The same alternate crop has already failed verification.
         model.complete.return_value, verdict()]
     crop_id, retry, reason, unusable = run(example, model)
     assert crop_id and not retry and not reason and not unusable
     record = read_json(example[0] / "illustration-crops" / crop_id / "crop.json")
     assert record["frame"]["visual_id"] == "v01"
-    assert model.complete.call_count == 7
+    assert model.complete.call_count == 6
     assert read_json(example[0] / "archive/attempt-01/status.json")["repairs"] == 2
 
 
@@ -844,7 +948,9 @@ def test_scroll_recovery_verifies_both_native_sources_and_reuses_success(scroll_
         assert images["SOURCE_FRAME_1"].read_bytes() == original[job / "frames/v01_aaaaaaaaaaaa.png"]
         assert images["SOURCE_FRAME_2"].read_bytes() == original[job / "frames/v02_aaaaaaaaaaaa.png"]
         assert illustration_crops.STITCH_INSTRUCTIONS in call.args[0]
-    assert "repair_feedback" not in json.loads(model.complete.call_args_list[-1].args[1])
+    context = json.loads(model.complete.call_args_list[-1].args[1])
+    assert "repair_feedback" not in context
+    assert context["detail_to_verify"] == "Подписи за границей кадра."
     assert all(path.read_bytes() == saved for path, saved in original.items())
     assert resolve_crop(job, evidence, "v01_ill01", crop_id).is_file()
     generator = Mock(side_effect=AssertionError("Successful source must be reused before native calls"))
@@ -869,6 +975,7 @@ def test_scroll_recovery_does_not_publish_a_mixed_stage_verdict(scroll_example):
 def test_scroll_recovery_skips_transient_errors_and_nonfigures(scroll_example, monkeypatch, failure):
     generator = Mock(side_effect=AssertionError("Recovery must not run"))
     monkeypatch.setattr(illustration_stitching, "stitched_sources", generator)
+    monkeypatch.setattr(illustration_recovery, "recovery_frame", generator)
     model = client()
     model.complete.side_effect = (RuntimeError("offline") if failure == "transport" else None)
     model.complete.return_value = {"status": "unusable", "box": [0, 0, 0, 0], "reason": "Только код."}
@@ -887,7 +994,124 @@ def test_scroll_recovery_bounds_independent_candidate_attempts(scroll_example, m
 
     assert not run(scroll_example, model)[0]
 
-    assert model.complete.call_count == 5  # one native call and two proposal/verification pairs
+    assert model.complete.call_count == 3  # Both stitched attempts use the same pixels.
+    attempt = scroll_example[0] / "archive/attempt-01"
+    assert (attempt / "stitched-02/verification/verdict.json").is_file()
+    assert not (attempt / "stitched-03").exists()
+
+
+@pytest.mark.parametrize("outcome,extra_calls", [
+    ("no_frame", 0), ("uncertain_proposal", 1), ("unusable", 1),
+    ("wrong_stage", 2), ("still_clipped", 2), ("pass", 2),
+])
+def test_one_new_video_candidate_bounds_calls_and_requires_independent_pass(example, monkeypatch, outcome, extra_calls):
+    job, evidence, _, original, _ = example
+    evidence["media"].update(clip_start=0, clip_end=10)
+    detail = "Верхние ряды графика обрезаны."
+    initial = {"status": "uncertain", "box": [0, 0, 0, 0], "reason": detail}
+
+    def select(media, reference, known, observation, question, folder):
+        assert known == [original] and question == detail
+        if outcome == "no_frame":
+            return None
+        path = folder / "sample.png"
+        pixels = pymupdf.Pixmap(original)
+        pixels.set_pixel(0, 0, (1, 2, 3))
+        pixels.save(path)
+        frame = {**reference, "visual_id": "new", "timestamp": 5, "sha256": sha256_file(path)}
+        return (path, frame), {"frame": frame, "media_sha256": media["sha256"], "detail_to_verify": question}
+
+    select = Mock(side_effect=select)
+    monkeypatch.setattr(illustration_recovery, "recovery_frame", select)
+    model = client()
+    responses = [initial]
+    if extra_calls == 1:
+        responses.append({**initial, "status": "unusable" if outcome == "unusable" else "uncertain"})
+    if extra_calls == 2:
+        verification = {"pass": verdict(), "wrong_stage": verdict("identity", "wrong_stage", "none"),
+                        "still_clipped": verdict("completeness", status="uncertain")}[outcome]
+        responses.extend([model.complete.return_value, verification])
+    model.complete.side_effect = responses
+
+    crop_id, retry, reason, unusable = run(example, model)
+
+    select.assert_called_once()
+    assert model.complete.call_count == 1 + extra_calls
+    assert not retry and not unusable
+    assert bool(crop_id) == (outcome == "pass") and bool(reason) == (outcome != "pass")
+    if extra_calls == 2:
+        call = model.complete.call_args_list[-1]
+        assert call.args[2] == crop_validation.CROP_VERIFICATION_SCHEMA
+        assert json.loads(call.args[1])["detail_to_verify"] == detail
+        assert model.complete.return_value["reason"] not in call.args[1]
+        assert dict(call.kwargs["images"])["ORIGINAL_FRAME"].read_bytes() == original.read_bytes()
+    if crop_id:
+        assert resolve_crop(job, evidence, "v01_ill01", crop_id).is_file()
+        assert run(example, model) == (crop_id, False, "", False)
+        assert model.complete.call_count == 3 and select.call_count == 1
+    else:
+        assert read_json(job / "archive/attempt-01/status.json")["status"] == "uncertain"
+        assert not list((job / "illustration-crops").glob("*/crop.json"))
+
+
+@pytest.mark.parametrize("detail,first,last", [
+    ("Верхние строки графика обрезаны.", 64, 0),
+    ("Нижние строки графика обрезаны.", 16, 80),
+    ("Края графика обрезаны.", 64, 0),
+])
+def test_recovers_missing_rows_from_recording_and_rechecks_archived_sources(example, tmp_path, detail, first, last):
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg is required to decode native frames")
+    job, evidence, _, reference, source = example
+    recording = tmp_path / "scroll.mkv"
+    page = np.random.default_rng(42).integers(20, 230, (35, 32, 3), dtype=np.uint8)
+    page = page.repeat(8, axis=0).repeat(8, axis=1)
+    offsets = [first] * 5 + [(first + last) // 2, last, last]
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size",
+                    "256x192", "-framerate", "1", "-i", "pipe:0", "-c:v", "ffv1", str(recording)],
+                   input=b"".join(page[start:start + 192].tobytes() for start in offsets), check=True)
+    digest = sha256_file(recording)
+    evidence["media"] = {"sha256": digest, "path": str(recording), "clip_start": 0, "clip_end": 4}
+    reference = reference.with_name(f"v01_{digest[:12]}.png")
+    video._native_frame(recording, video.probe_video(recording), 3, reference)
+    observation = evidence["visuals"][0]["illustrations"][0]
+    observation["box"] = [0, 0, 1, 1]
+    shutil.copyfile(reference, source)
+    observation["image_sha256"] = sha256_file(source)
+    write_json(source.parent / "manifest.json", {"version": 1, "assets": {
+        "v01_ill01": {"path": "illustrations/v01_ill01.png", "sha256": sha256_file(source)}}})
+    uncertain = {"status": "uncertain", "reason": detail, "box": [0, 0, 0, 0]}
+    model = client()
+    model.complete.side_effect = [uncertain]
+    assert not run(example, model)[0] and model.complete.call_count == 1  # same view throughout clip
+
+    evidence["media"]["clip_end"] = 8
+    model.complete.side_effect = [uncertain, {"status": "cropped", "reason": "Все строки в кадре.",
+                                             "box": [0, 0, 256, 256]}, verdict()]
+    crop_id, retry, reason, unusable = run(example, model)
+
+    assert crop_id and not retry and not reason and not unusable
+    assert model.complete.call_count == 4  # recheck original uncertainty, then one proposal and one check
+    cache = job / "illustration-crops" / crop_id
+    recovery = read_json(cache / "crop.json")["inputs"]["video_recovery"]
+    assert recovery["sample"]["timestamp"] == 6 and recovery["media_sha256"] == digest
+    assert recovery["scroll"]["translation_y"] == last - first and recovery["detail_to_verify"] == detail
+    for call in model.complete.call_args_list[-2:]:
+        images = dict(call.kwargs["images"])
+        assert sha256_file(images["SOURCE_FRAME_1"]) == sha256_file(reference)
+        assert sha256_file(images["SOURCE_FRAME_2"]) == recovery["sample"]["sha256"]
+    assert json.loads(model.complete.call_args.args[1])["detail_to_verify"] == detail
+    recording.unlink()
+    crop = resolve_crop(job, evidence, "v01_ill01", crop_id)
+    start = min(first, last)
+    assert pymupdf.Pixmap(crop).samples == page[start:start + 256].tobytes()
+    assert run(example, model) == (crop_id, False, "", False)
+    assert model.complete.call_count == 4
+    shutil.copyfile(reference, cache / "verification/source-frame-02.png")
+    with pytest.raises(ValueError, match="source frames"):
+        resolve_crop(job, evidence, "v01_ill01", crop_id)
 
 
 @pytest.mark.parametrize("changed", ["source", "assembly", "crop"])

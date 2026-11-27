@@ -512,6 +512,10 @@ does not invalidate a readable screenshot. For figures taller than the viewport,
 matching scroll views can be joined using their original pixels and independently
 verified against both source frames before publication.
 Failed crops get at most two repairs. Every alternate is independently verified.
+After an `uncertain` result the verifier also checks the specific missing detail.
+If the saved views are exhausted, a local search of the recording can supply one new
+candidate. This adds at most one crop proposal and one independent verification for
+that illustration. Without new evidence, it adds zero model calls.
 Hands, fingers and held objects are excluded from published screenshots without
 cropping away the figure. The notes model also receives up to four native context
 frames for ambiguous candidates and selects complete representatives before
@@ -586,9 +590,13 @@ contexts, and response schema. Current diagnostics are saved directly under
 
 Requests are saved before transmission, including retries and failed parent
 requests that lead to chapter splitting. If saving fails, the request is not sent.
-Manual export makes no model calls. Cached reconstruction/consolidation verdicts
-are reused, but imported drawings and new consolidation decisions require visual
-verification. Each ordinary `notes` invocation replaces the generated handoff inputs
+Manual export makes no model calls. Repeated illustration checks can reuse a validated
+reply from the same job when the serialized request is byte-for-byte identical.
+This includes frame ranking, crop proposals and visual comparisons. A reused reply
+is marked `"reused": true` in `call.json`. An `uncertain` verdict or individual
+check, an invalid reply, or a missing answer requires a fresh call on retry.
+Existing handoffs can supply these replies when they contain the matching POST and response.
+Each ordinary `notes` invocation replaces the generated handoff inputs
 and current diagnostics while retaining existing `handoff/runs/` archives and
 unrelated operator files. `--rebuild` removes the entire handoff directory first.
 No new run archives are created. Authentication

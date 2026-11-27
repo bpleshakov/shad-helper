@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .chapter_progress import notes_phase, retry_delay
+from .illustration_replies import preserve_archived_replies
 from .jobs import (
     VIDEO_EVIDENCE_VERSION,
     NoteOrder,
@@ -876,7 +877,8 @@ def reset_notes(job, order=NoteOrder.CHRONOLOGICAL):
     if not any(edition.project(job, existing=True).exists()
                or any((edition.workspace(job) / name).exists() for name in artifacts)
                for edition in NoteOrder if edition not in orders):
-        names.extend(("illustration-crops", "illustration-verification", "illustration-stitches"))
+        names.extend(("illustration-crops", "illustration-verification", "illustration-stitches",
+                      "checkpoints/illustration-replies"))
     remove_artifacts(job, tuple(names))
 
 
@@ -915,7 +917,8 @@ def load_outline(job, evidence, order=NoteOrder.CHRONOLOGICAL):
     return outline
 
 
-def clear_handoff(handoff):
+def clear_handoff(job, handoff):
+    preserve_archived_replies(job, handoff)
     for name in ("inputs", "requests", "verification", "figure-reconciliation"):
         folder = handoff / name
         if folder.exists():
@@ -1101,7 +1104,7 @@ def _draft_editions(job, evidence, outline, client, contexts, resolutions):
     primary = ChapterNotes(job, outline, client, contexts)
     order = NoteOrder.LOGICAL
     logical = SharedEditionDrafts(job, load_outline(job, evidence, order), client, order)
-    clear_handoff(logical.workspace / "handoff")
+    clear_handoff(job, logical.workspace / "handoff")
     prepare_handoff(job, logical.outline, order)
     write_json(logical.workspace / "outline.json", logical.outline)
     binding = fingerprint(evidence)
@@ -1242,7 +1245,7 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
                                    shared=shared)
     write_json(outline_file, outline)
     handoff = workspace / "handoff"
-    clear_handoff(handoff)
+    clear_handoff(job, handoff)
     contexts = {}
     if not incoming:
         handoff = export_handoff(job, evidence, outline, contexts=contexts, order=order, shared=shared)

@@ -1,4 +1,5 @@
 import json
+import shutil
 from copy import deepcopy
 from pathlib import Path
 
@@ -6,7 +7,7 @@ import httpx
 import pymupdf
 import pytest
 
-from shad_helper import illustration_crops
+from shad_helper import illustration_crops, openai_client
 from shad_helper import illustration_verification as verification
 from shad_helper.crop_validation import CROP_VERIFICATION_SCHEMA
 from shad_helper.jobs import read_json, sha256_file, write_json
@@ -157,6 +158,8 @@ def test_invalid_tikz_falls_back_before_comparison(example, monkeypatch):
     assert "компиляцию" in accepted["issues"][0]["description"]
     assert len(client.calls) == 1 and client.calls[0][2] == verification.REPAIR_SCHEMA
     assert retry is False
+    finalize(example, client, "retry")
+    assert [call[2] for call in client.calls] == [verification.REPAIR_SCHEMA] * 2
 
 
 def test_fallback_never_promotes_unverified_local_description_into_notes(example):
@@ -170,20 +173,20 @@ def test_fallback_never_promotes_unverified_local_description_into_notes(example
 
 
 @pytest.mark.parametrize("verdict", ["pass", "fail", "uncertain"])
-def test_completed_decisions_are_cached_and_copied_to_each_archive(example, verdict):
+def test_definitive_decisions_are_cached_and_uncertain_decisions_rechecked(example, verdict):
     job, _, _, renders = example
     client = Client({"verdict": verdict, "reason": "Результат проверки."})
     first, _ = finalize(example, client)
     second, retry = finalize(example, client, "second-attempt")
     assert second == first and retry is False
-    assert len(client.calls) == (1 if verdict == "pass" else 3)
-    assert len(renders) == (1 if verdict == "pass" else 2)
+    assert len(client.calls) == {"pass": 1, "fail": 3, "uncertain": 5}[verdict]
+    assert len(renders) == {"pass": 1, "fail": 2, "uncertain": 4}[verdict]
     assert (job / "second-attempt" / "illustration-verification" / "drawing"
             / "artifacts" / "preview.png").is_file()
 
 
 @pytest.mark.parametrize("corruption", ["missing_preview", "changed_preview", "invalid_verdict"])
-def test_incomplete_or_modified_verifier_cache_requires_fresh_comparison(example, corruption):
+def test_incomplete_or_modified_verifier_cache_rebuilds_and_rechecks_pixels(example, corruption):
     job, _, _, renders = example
     client = Client()
     finalize(example, client)
@@ -195,7 +198,9 @@ def test_incomplete_or_modified_verifier_cache_requires_fresh_comparison(example
     else:
         (cache / "verdict.json").write_text("invalid JSON")
     finalize(example, client, "second-attempt")
-    assert len(client.calls) == len(renders) == 2
+    assert len(renders) == 2 and len(client.calls) == 1
+    assert read_json(cache / "call.json")["reused"]
+    assert read_json(cache / "verdict.json")["preview_sha256"] == sha256_file(cache / "preview.png")
 
 
 def test_invalid_model_response_is_archived_before_fallback(example):
@@ -232,6 +237,33 @@ def test_verification_records_exact_plan_request_and_restores_recorder(example):
     assert "private-token" not in (archive / "http-001.request.json").read_text()
 
 
+@pytest.mark.parametrize("change", ["path", "strict_schema_default", "labels", "order", "reasoning"])
+def test_comparison_cache_matches_serialized_request(example, monkeypatch, change):
+    job = example[0]
+    source, preview = png(job / "source.png"), png(job / "preview.png", 100)
+    images = [("SOURCE", source), ("RECONSTRUCTION", preview)]
+    client = Client()
+    schema = verification.VERIFICATION_SCHEMA
+    verification._compare(job, client, source, preview, "График", job / "first", images=images)
+    if change == "path":
+        copied = job / "same-source.png"
+        shutil.copyfile(source, copied)
+        images[0] = ("SOURCE", copied)
+    elif change == "strict_schema_default":
+        schema = {**schema, "default": {}}  # Removed by the wire serializer.
+    elif change == "labels":
+        images[0] = ("OTHER", source)
+    elif change == "order":
+        images.reverse()
+    else:
+        monkeypatch.setattr(openai_client, "DEFAULT_REASONING_EFFORT", "high")
+    second = job / "second"
+    verification._compare(job, client, source, preview, "График", second, images=images, schema=schema)
+    same = change in {"path", "strict_schema_default"}
+    assert len(client.calls) == (1 if same else 2)
+    assert read_json(second / "call.json").get("reused", False) == same
+
+
 @pytest.mark.parametrize("changed", ["tikz", "source", "model", "prompt", "render", "policy"])
 def test_verification_cache_tracks_source_and_all_verification_inputs(example, monkeypatch, changed):
     job, evidence, notes, renders = example
@@ -255,7 +287,9 @@ def test_verification_cache_tracks_source_and_all_verification_inputs(example, m
         monkeypatch.setattr(verification, "VERIFICATION_POLICY_VERSION",
                             verification.VERIFICATION_POLICY_VERSION + 1)
     finalize(example, client, "second-attempt")
-    assert len(client.calls) == len(renders) == 2
+    assert len(renders) == 2
+    # The fixture renders identical pixels even when the TikZ or renderer version changes.
+    assert len(client.calls) == (2 if changed in {"source", "model", "prompt"} else 1)
 
 
 @pytest.mark.parametrize("source_kind,issue", [("printed", False), ("drawn", True), ("unknown", True)])
@@ -406,6 +440,7 @@ def test_equivalent_rejections_share_check_and_reuse_fallback(example, monkeypat
                         lambda observations, sources, **kwargs: {key: [key] for key in sources})
     monkeypatch.setattr(verification, "_cached_verdict", lambda *args: None)
     monkeypatch.setitem(verification.BATCH_SETTINGS, "max_sources", 1)
+    shutil.rmtree(example[0] / "checkpoints/illustration-replies")
     baseline_client = RejectTarget()
     baseline, retry = finalize(example, baseline_client, "ungrouped-attempt")
     assert baseline == accepted and not retry
@@ -567,6 +602,7 @@ def test_mixed_batch_results_preserve_sequential_fallbacks_and_prose_refs(exampl
                if index not in (2, 3))
     monkeypatch.setitem(verification.BATCH_SETTINGS, "max_sources", 1)
     monkeypatch.setattr(verification, "_cached_verdict", lambda *args: None)
+    shutil.rmtree(example[0] / "checkpoints/illustration-replies")
     baseline = Mixed()
     sequential, retry = finalize(example, baseline, "sequential")
     assert sequential == accepted and not retry
@@ -621,6 +657,9 @@ def test_only_uncertain_source_is_rechecked_individually(example):
     assert accepted == notes and not retry and len(client.calls) == 2
     assert sha256_file(client.calls[-1][3][0][1]) == sha256_file(job / "illustrations/v05_ill01.png")
     assert len(list((job / "illustration-verification").glob("*/batch.json"))) == 7
+    batch = next((job / "attempt/illustration-batches").iterdir())
+    digest = read_json(batch / "call.json")["request_sha256"]
+    assert not (job / "checkpoints/illustration-replies" / (digest + ".json")).exists()
 
 
 @pytest.mark.parametrize("change", ["caption", "content", "model", "prompt", "source", "target",
@@ -655,7 +694,10 @@ def test_batch_cache_tracks_pair_inputs_and_batch_provenance(example, monkeypatc
     else:
         next((job / "illustration-verification/batches").glob("*/response.json")).unlink()
     accepted, retry = finalize(example, client, "changed")
-    assert accepted == notes and not retry and len(client.calls) == 2
+    assert accepted == notes and not retry
+    assert len(client.calls) == (1 if change == "missing_response" else 2)
+    if change == "missing_response":
+        assert next((job / "illustration-verification/batches").glob("*/response.json")).is_file()
     assert len(client.calls[-1][3]) == (2 if change in {
         "source", "corrupt_source", "wrong_source_label"} else 9)
 
@@ -691,7 +733,7 @@ def test_batch_replay_retains_individual_results_and_validates_source_hashes(exa
         target = job / "illustrations/v01_ill01.png"
         (artifacts / "source.png").write_bytes(source.read_bytes())
         (artifacts / "preview.png").write_bytes(target.read_bytes())
-        verification._compare(Client(), artifacts / "source.png", artifacts / "preview.png",
+        verification._compare(job, Client(), artifacts / "source.png", artifacts / "preview.png",
                               json.dumps({"observation": str(number), "selected_figure": "Общий рисунок",
                                           "selected_content": "Сравнение"}), artifacts,
                               instructions=verification.CONSOLIDATION_INSTRUCTIONS)
@@ -1433,6 +1475,7 @@ def test_visual_shortlist_reduces_calls_without_changing_notes(
     monkeypatch.setattr(verification, "_matching_figures", lambda current, retained, observations,
                         **kwargs: matching(current, retained, observations))
     monkeypatch.setattr(verification, "_cached_verdict", lambda *args: None)
+    shutil.rmtree(job / "checkpoints/illustration-replies")
     baseline = Compare()
     previous, retry = finalize(example, baseline, "baseline")
     assert not retry and previous == accepted
@@ -1685,7 +1728,7 @@ def test_quicksort_tree_keeps_verified_board_when_lomuto_drops_it(example, direc
     if direct != "offline":
         calls = len(client.calls)
         replay, _ = verification.reconcile_illustrations(notes, evidence, job, archive, client)
-        assert replay == accepted and len(client.calls) == calls
+        assert replay == accepted and len(client.calls) == calls + (direct == "uncertain")
 
 
 def test_identical_pixels_with_distinct_intended_figures_need_a_verdict(example):

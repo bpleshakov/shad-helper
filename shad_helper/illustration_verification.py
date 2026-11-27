@@ -27,6 +27,7 @@ from .illustration_matching import (
     candidate_limit,
     visually_plausible,
 )
+from .illustration_replies import checked_reply, definitive_reply
 from .illustration_states import (
     SOURCE_STATE_SETTINGS,
     group_source_states,
@@ -36,7 +37,7 @@ from .illustration_states import (
 from .illustrations import illustration_index
 from .jobs import fingerprint, read_json, sha256_file, write_json
 from .openai_client import DEFAULT_REASONING_EFFORT, ResponseError
-from .run_diagnostics import record_requests, request_operation, timed_step
+from .run_diagnostics import request_operation, timed_step
 from .schemas import FIGURE_KINDS, coverage_blocks, replacement_blocks
 
 VERIFICATION_POLICY_VERSION = 2
@@ -199,7 +200,7 @@ def _unpublish(notes, block, reason, *, unusable=False, accepted_ids=None):
 
 
 @request_operation("repairs")
-def _repair_reconstruction(block, source, verdict, cache, client):
+def _repair_reconstruction(job, block, source, verdict, cache, client):
     """One correction, independently rendered and judged; cache only complete attempts."""
     folder = cache / "repair"
     signature = fingerprint({"content": block["content"], "source": sha256_file(source),
@@ -209,6 +210,7 @@ def _repair_reconstruction(block, source, verdict, cache, client):
     try:
         record = read_json(completed)
         if (record["signature"] == signature and _valid_verdict(record["verdict"])
+                and definitive_reply(record["verdict"])
                 and record["preview_sha256"] == sha256_file(folder / "preview.png")
                 and record["content_sha256"] == sha256_file(folder / "candidate.tex")):
             return (folder / "candidate.tex").read_text(), record["verdict"], False
@@ -216,23 +218,28 @@ def _repair_reconstruction(block, source, verdict, cache, client):
         pass
     folder.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, folder / "source.png")
+
+    def render_candidate(value):
+        if (not isinstance(value, dict) or set(value) != {"content"}
+                or not isinstance(value["content"], str) or not value["content"].strip()):
+            return False
+        (folder / "candidate.tex").write_text(value["content"])
+        preview = rendering.render_diagram_preview(value["content"], folder / "render")
+        shutil.copyfile(preview, folder / "preview.png")
+        return True
+
     try:
-        response = _compare(client, folder / "source.png", folder / "source.png",
+        response = _compare(job, client, folder / "source.png", folder / "source.png",
                             json.dumps({"content": block["content"], "defect": verdict},
                                        ensure_ascii=False), folder,
                             instructions=REPAIR_INSTRUCTIONS, schema=REPAIR_SCHEMA,
-                            validator=lambda value: isinstance(value, dict)
-                            and set(value) == {"content"} and isinstance(value["content"], str)
-                            and bool(value["content"].strip()))
+                            validator=render_candidate)
         content = response["content"]
-        (folder / "candidate.tex").write_text(content)
-        preview = rendering.render_diagram_preview(content, folder / "render")
-        shutil.copyfile(preview, folder / "preview.png")
         verification = folder / "verification"
         verification.mkdir(exist_ok=True)
         for name in ("source.png", "preview.png"):
             shutil.copyfile(folder / name, verification / name)
-        checked = _compare(client, verification / "source.png", verification / "preview.png",
+        checked = _compare(job, client, verification / "source.png", verification / "preview.png",
                            block.get("caption", ""), verification)
         write_json(completed, {"signature": signature, "content_sha256": sha256_file(
             folder / "candidate.tex"), "preview_sha256": sha256_file(folder / "preview.png"),
@@ -309,7 +316,7 @@ def _cached_verdict(cache, validator=_valid_verdict):
             if (response.get(batch["source_label"]) != value.get("result")
                     or members.get(batch["source_label"]) != cache.name):
                 return None
-        if (isinstance(value, dict) and validator(value.get("result"))
+        if (isinstance(value, dict) and validator(value.get("result")) and definitive_reply(value["result"])
                 and value.get("preview_sha256") == sha256_file(cache / "preview.png")):
             return value["result"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -318,38 +325,29 @@ def _cached_verdict(cache, validator=_valid_verdict):
 
 
 @timed_step("figure_comparison")
-def _compare(client, source, preview, description, folder, *, instructions=None,
+def _compare(job, client, source, preview, description, folder, *, instructions=None,
              schema=VERIFICATION_SCHEMA, validator=_valid_verdict, retry=False, images=None):
     instructions = VERIFICATION_INSTRUCTIONS if instructions is None else instructions
     text = "Сопоставь учебные рисунки. Контекст: " + description
     images = images if images is not None else [("SOURCE", source), ("RECONSTRUCTION", preview)]
-    write_json(folder / "call.json", {
-        "instructions": instructions, "text": text,
-        "schema": schema, "model": getattr(client, "model", None),
-        "images": [{"label": label, "file": str(path.absolute().relative_to(folder.absolute(), walk_up=True)),
-                    "sha256": sha256_file(path)}
-                   for label, path in images],
-    })
-    if client is None:
-        raise RuntimeError("Visual verification client is unavailable")
-    with record_requests(client, folder):
-        for attempt in range(4 if retry else 1):
-            try:
-                response = client.complete(instructions, text, schema, images=images)
-                write_json(folder / "response.json", response)
-                if not validator(response):
-                    raise ValueError("Invalid visual verification response")
-                return response
-            except (PlanAccessError, ResponseError, OSError, httpx.HTTPError) as error:
-                write_json(folder / f"attempt-{attempt + 1:02d}" / "error.json",
-                           {"type": type(error).__name__, "message": str(error)})
-                if (not retry or attempt == 3 or getattr(error, "status", None) in (401, 403)
-                        or getattr(error, "code", None) in ("model_unavailable", "context_length_exceeded")):
-                    raise
-                delay = 5 * 2 ** attempt
-                notes_phase("retrying illustration comparison")
-                print(f"Retrying illustration comparison ({attempt + 1}/3) in {delay} seconds.", flush=True)
-                retry_delay(delay, time.sleep)
+
+    def validate(response):
+        if not validator(response):
+            raise ValueError("Invalid visual verification response")
+
+    for attempt in range(4 if retry else 1):
+        try:
+            return checked_reply(job, client, folder, instructions, text, schema, images, validate)
+        except (PlanAccessError, ResponseError, OSError, httpx.HTTPError) as error:
+            write_json(folder / f"attempt-{attempt + 1:02d}" / "error.json",
+                       {"type": type(error).__name__, "message": str(error)})
+            if (not retry or attempt == 3 or getattr(error, "status", None) in (401, 403)
+                    or getattr(error, "code", None) in ("model_unavailable", "context_length_exceeded")):
+                raise
+            delay = 5 * 2 ** attempt
+            notes_phase("retrying illustration comparison")
+            print(f"Retrying illustration comparison ({attempt + 1}/3) in {delay} seconds.", flush=True)
+            retry_delay(delay, time.sleep)
 
 
 def _consolidation_request(observation, block, job, evidence, client, *, source_block=None,
@@ -458,7 +456,7 @@ def _batch_consolidations(requests, job, folder, client):
                        "sources": contexts}
         started = time.perf_counter()
         try:
-            response = _compare(client, images[1][1], images[0][1],
+            response = _compare(job, client, images[1][1], images[0][1],
                                 json.dumps(description, ensure_ascii=False), destination,
                                 instructions=CONSOLIDATION_INSTRUCTIONS + BATCH_INSTRUCTIONS,
                                 schema=schema, images=images,
@@ -508,7 +506,7 @@ def _consolidation(observation, block, job, evidence, folder, client, *, source_
         shutil.copyfile(request["source"], cache / "source.png")
         shutil.copyfile(request["representative"], cache / "preview.png")
         try:
-            verdict = _compare(client, cache / "source.png", cache / "preview.png",
+            verdict = _compare(job, client, cache / "source.png", cache / "preview.png",
                                json.dumps(request["description"], ensure_ascii=False), cache,
                                instructions=CONSOLIDATION_INSTRUCTIONS, retry=True)
             write_json(cache / "verdict.json", {"result": verdict,
@@ -837,15 +835,15 @@ def _checked_drawing(job, block, client, context, images, archive, *, rejected=N
         saved = read_json(cache / "verdict.json")
     except (OSError, ValueError):
         saved = {}
-    if rejected is not None and image.stem == rejected[0].stem:
+    if rejected is not None and image.stem == rejected[0].stem and definitive_reply(rejected[1]):
         verdict = rejected[1]  # Identical bytes cannot correct the reported defect.
     elif "source_marks_to_omit" in context and image.stem == sha256_file(images[0][1]):
         verdict = {"verdict": "fail", "reason": "Повторён исходный снимок с посторонними пометками."}
     elif (isinstance(saved, dict) and saved.get("image_sha256") == image.stem
-          and _valid_verdict(saved.get("result"))):
+          and _valid_verdict(saved.get("result")) and definitive_reply(saved["result"])):
         return cache, image, saved["result"]
     else:
-        verdict = _compare(client, images[0][1], image, json.dumps(context, ensure_ascii=False),
+        verdict = _compare(job, client, images[0][1], image, json.dumps(context, ensure_ascii=False),
                            cache / "verification", instructions=instructions,
                            images=[*images, ("GENERATED", image)])
     write_json(cache / "verdict.json", {"result": verdict, "image_sha256": image.stem})
@@ -989,7 +987,7 @@ def finalize_illustrations(notes: dict, evidence: dict, job: Path, folder: Path,
                         rendered = rendering.render_diagram_preview(block["content"], cache / "render")
                         shutil.copyfile(rendered, preview)
                         shutil.copyfile(source, cache / "source.png")
-                        verdict = _compare(client, cache / "source.png", preview,
+                        verdict = _compare(job, client, cache / "source.png", preview,
                                            observation["description"], cache)
                         write_json(cached, {"result": verdict,
                                             "preview_sha256": sha256_file(preview)})
@@ -1007,7 +1005,7 @@ def finalize_illustrations(notes: dict, evidence: dict, job: Path, folder: Path,
                                                        "message": str(error)})
                 if verdict["verdict"] != "pass" and not transient:
                     content, repaired, repair_retry = _repair_reconstruction(
-                        block, source, verdict, cache, client)
+                        job, block, source, verdict, cache, client)
                     transient |= repair_retry
                     if repaired["verdict"] == "pass":
                         block["content"] = content
@@ -1167,7 +1165,7 @@ def _panel_coverage(source, candidates, observations, job, evidence, folder, cli
             saved = None
         verdict = saved.get("result") if isinstance(saved, dict) and saved.get("inputs") == key else None
         if not valid(verdict):
-            verdict = _compare(client, image, pictures[1][1], json.dumps(details, ensure_ascii=False),
+            verdict = _compare(job, client, image, pictures[1][1], json.dumps(details, ensure_ascii=False),
                                cache, instructions=PANEL_INSTRUCTIONS, schema=schema,
                                validator=valid, images=pictures)
             write_json(record, {"inputs": key, "result": verdict})
@@ -1229,7 +1227,7 @@ def _reconcile_pair(left, right, observations, job, evidence, folder, client, *,
         shutil.copyfile(source, cache / "source.png")
         shutil.copyfile(preview, cache / "preview.png")
         try:
-            verdict = _compare(client, cache / "source.png", cache / "preview.png",
+            verdict = _compare(job, client, cache / "source.png", cache / "preview.png",
                                json.dumps(figures, ensure_ascii=False), cache,
                                instructions=RECONCILIATION_INSTRUCTIONS,
                                schema=RECONCILIATION_SCHEMA, validator=_valid_reconciliation, retry=True)

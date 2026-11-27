@@ -82,8 +82,9 @@ def chapter_plan(evidence, base, frames, batch_ends):
 def _policy():
     # Include changes to prompts, verification, retrieval and LaTeX checks on resume.
     modules = ("chapter_pipeline", "notes", "illustrations", "illustration_verification",
-               "illustration_crops", "illustration_generation", "codex_images", "crop_validation",
-               "illustration_stitching", "illustration_states", "illustration_matching", "rendering", "schemas")
+               "illustration_crops", "illustration_replies", "illustration_generation", "codex_images", "crop_validation",
+               "illustration_stitching", "illustration_recovery", "illustration_states", "illustration_matching",
+               "rendering", "schemas")
     return fingerprint([sha256_file(Path(__file__).with_name(name + ".py")) for name in modules])
 
 
@@ -121,7 +122,7 @@ class ChapterPipeline:
         for edition, outline in self.outlines.items():
             workspace = edition.workspace(self.job)
             write_json(workspace / "outline.json", outline)
-            notes.clear_handoff(workspace / "handoff")
+            notes.clear_handoff(self.job, workspace / "handoff")
             notes.prepare_handoff(self.job, outline, edition)
         self.transcript = evidence
         self.frames = [{"id": item["id"], "timestamp": item["timestamp"],
@@ -265,7 +266,7 @@ class ChapterPipeline:
             if saved is not None and record["visuals"] != saved["visuals"][seen:seen + len(record["visuals"])]:
                 # Extraction changed. Replay the consumed ready chapters against the
                 # new evidence before continuing with the remaining live queue.
-                notes.clear_handoff(self.handoff)
+                notes.clear_handoff(self.job, self.handoff)
                 notes.prepare_handoff(self.job, self.outline, self.order)
                 return self._run_notes([self.root / "ready" / (e["chapter"]["id"] + ".json")
                                         for e in self.plan[:count]])

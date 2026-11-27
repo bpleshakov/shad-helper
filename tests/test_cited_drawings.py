@@ -102,7 +102,7 @@ def test_failed_pixel_check_cannot_publish_or_cache_a_native_drawing(tmp_path, m
     monkeypatch.setattr(notes, "retry_delay", lambda *_: None)
     result = notes.generate_notes(tmp_path, tmp_path / "state", client=client, order="chronological")
     assert result.name == "handoff"
-    assert client.calls["verify"] == 4
+    assert client.calls["verify"] == 1
     assert not (tmp_path / "notes.json").exists()
     with pytest.raises(ValueError):
         resolve_crop(tmp_path, evidence, "other")
@@ -148,7 +148,8 @@ def test_resume_repairs_the_saved_draft_without_requesting_new_notes(tmp_path, l
     crop.write_bytes(b"damaged")
     assert run().name == "main.tex"
     assert run().name == "main.tex"
-    assert client.calls == {"primary": 1, "locate": 2, "verify": 2}
+    checks = 1 if legacy else 2
+    assert client.calls == {"primary": 1, "locate": checks, "verify": checks}
     graph = read_json(path)["result"]["chapters"][0]["blocks"][-1]
     assert resolve_crop(tmp_path, evidence, graph["illustration_id"], graph["illustration_crop_id"]).is_file()
 

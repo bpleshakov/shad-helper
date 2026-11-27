@@ -200,7 +200,16 @@ class PlanClient:
     def complete(self, instructions: str, text: str, schema: dict | None = None,
                  *, pdf: Path | None = None,
                  images: list[tuple[str, Path]] | None = None) -> dict:
-        raw = self._request(instructions, text, schema=schema, pdf=pdf, images=images)
+        payload = self.request_payload(self.model, instructions, text, schema, pdf=pdf, images=images)
+        return self.complete_payload(payload)
+
+    def complete_payload(self, payload: bytes) -> dict:
+        try:
+            raw = self._complete(payload)
+        except PlanAccessError as exc:
+            if not self._fallback_to_login(exc):
+                raise
+            raw = self._complete(payload)
         try:
             value = json.loads(raw)
         except ValueError as exc:
@@ -224,7 +233,9 @@ class PlanClient:
             raise ResponseError("Codex returned an invalid PNG illustration.") from exc
         return data
 
-    def _request(self, instructions, text, *, schema=None, pdf=None, images=None):
+    @staticmethod
+    def request_payload(model, instructions, text, schema=None, *, pdf=None, images=None):
+        """Serialize the bytes sent to the Responses endpoint, including ordered attachments."""
         content = [{"type": "input_text", "text": text}]
         if pdf is not None:
             pdf = Path(pdf)
@@ -243,16 +254,10 @@ class PlanClient:
                 {"type": "input_image", "detail": "high", "image_url":
                  "data:image/png;base64," + base64.b64encode(data).decode("ascii")},
             ))
-        body = {"model": self.model, "reasoning": {"effort": DEFAULT_REASONING_EFFORT}, "instructions": instructions, "input": [{"role": "user", "content": content}], "store": False, "stream": True}
+        body = {"model": model, "reasoning": {"effort": DEFAULT_REASONING_EFFORT}, "instructions": instructions, "input": [{"role": "user", "content": content}], "store": False, "stream": True}
         if schema is not None:
             body["text"] = {"format": {"type": "json_schema", "name": "lecture_notes", "schema": _strict_schema(schema), "strict": True}}
-        payload = _serialize(body)
-        try:
-            return self._complete(payload)
-        except PlanAccessError as exc:
-            if not self._fallback_to_login(exc):
-                raise
-            return self._complete(payload)
+        return _serialize(body)
 
     def _complete(self, payload):
         available = self.models() if self._available_models is None else self._available_models

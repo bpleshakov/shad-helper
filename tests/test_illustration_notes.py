@@ -354,7 +354,7 @@ def test_rejected_drawing_is_corrected_using_feedback_and_checked_again(
     assert (archive / "preview.png").read_bytes() == corrected.getvalue()
     assert read_json(archive / "verdict.json")["verdict"] == "pass"
     notes.generate_notes(tmp_path, tmp_path / "auth", client=client)
-    assert len(client.image_requests) == 2 and client.verifications == attempts + 1
+    assert len(client.image_requests) == 2 and client.verifications == 2 * attempts
 
 
 @pytest.mark.parametrize(("screenshot_ok", "repeat_image"), [(True, False), (False, False), (True, True)])

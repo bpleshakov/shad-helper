@@ -13,8 +13,7 @@ Before refining an uncached crop, visually rank its native frame and up to six
 saved frames within 30 seconds, sampled near, midway and farther away on each
 side. Prefer a complete, sharp direct screen capture to a filmed projection of
 the same content. Projector lag can change parameters or drawing stages: similarity
-and temporal proximity do not establish identity. Selection uses existing frames;
-it does not extract new video frames or invent unseen content.
+and temporal proximity do not establish identity. This initial ranking uses saved frames.
 
 The original remains a fallback. An unavailable ranking may still publish an
 independently verified original, but records retry state instead of caching the
@@ -28,6 +27,16 @@ nearby frames by a vertical translation. The overlap must match informative pixe
 static views, ambiguous alignment and changed content are rejected. The assembly
 keeps original pixels without scaling, drawing or blending. It is only a candidate:
 crop selection and independent verification still inspect both contributing frames.
+
+After an `uncertain` result, the next crop verifier receives the specific unresolved
+detail. It checks the overlapping content for the same figure and teaching stage and
+looks for the missing detail in the crop. This uses the existing verification call.
+If the saved views and scroll assemblies have been exhausted, the pipeline searches
+the original recording locally within 90 seconds of the reference, inside the source clip.
+It submits at most one new view. For a clipped printed figure, matching scroll views
+can supply a single candidate assembled from both originals. A new view costs one
+crop proposal and, only when bounds are proposed, one independent verification.
+Finding no new evidence costs zero model calls. An inconclusive result stays unresolved.
 
 ## Independent verification and reconstruction
 
