@@ -40,6 +40,101 @@ def attempt(job):
     return job / "handoff/requests/ch001/attempt-01"
 
 
+@pytest.mark.parametrize("order", list(notes.NoteOrder))
+@pytest.mark.parametrize("context", [{}, {"shared_figures": []}])
+def test_chapter_instructions_require_braced_roman_labels(order, context):
+    prompt = notes._instructions(order, context)
+    assert r"\textrm{OOB}" in prompt and r"\rm " in prompt
+
+
+def test_legacy_rm_is_retried_before_illustration_work(tmp_path, monkeypatch):
+    prepare_job(tmp_path)
+    evidence = read_json(tmp_path / "evidence.json")
+    chapter = notes.default_outline(evidence)["chapters"][0]
+    chapter["id"] = "ch009"
+    context = notes.chapter_context(evidence, chapter)
+    # Illustrated drafts defer their full compile until after verification.
+    monkeypatch.setattr(notes, "_context_illustrations", lambda unused: {"source": {"source_kind": "printed"}})
+    checker = Mock(side_effect=AssertionError("Illustrated drafts should defer compilation"))
+    monkeypatch.setattr(rendering, "validate_chapter_latex", checker)
+    client = Client("")
+    original = client.complete
+    calls = []
+
+    def complete(instructions, text, schema):
+        calls.append(instructions)
+        reply = original(instructions, text, schema)
+        block = reply["chapters"][0]["blocks"][1]
+        block.update(id="ch009_oob", kind="definition", content=(
+            r"Прогноз \(\hat y_i^{\rm OOB}\)." if len(calls) == 1
+            else r"Прогноз \(\hat y_i^{\textrm{OOB}}\)."))
+        return reply
+
+    client.complete = complete
+    result = notes._generate_chapter(client, json.dumps(context), evidence, chapter, {}, tmp_path)
+    assert len(calls) == 2 and "ch009_oob" in calls[1]
+    assert r"\textrm{OOB}" in calls[0] and r"\textrm{OOB}" in calls[1]
+    assert r"\rm" in read_json(tmp_path / "attempt-01/status.json")["error"]
+    assert r"\rm OOB" in read_json(tmp_path / "attempt-01/response.json")["chapters"][0]["blocks"][1]["content"]
+    assert result["chapters"][0]["blocks"][1]["content"] == r"Прогноз \(\hat y_i^{\textrm{OOB}}\)."
+    checker.assert_not_called()
+
+
+def test_persistent_legacy_rm_never_checkpoints_a_bad_draft(tmp_path):
+    prepare_job(tmp_path)
+    client = Client(r"y^{\rm OOB}")
+    result = notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=client)
+    assert result == tmp_path / "handoff" and len(client.calls) == 4
+    assert r"\textrm{...}" in read_json(result / "status.json")["reason"]
+    assert not (tmp_path / "checkpoints/notes/ch001.json").exists()
+
+
+@pytest.mark.parametrize("kind,content,expected", [
+    ("diagram", r"\node {$y^{\rm OOB}$};", "b1"),
+    ("math", r"X_{\rm{new}}", "b1"),
+    ("definition", r"Прогноз \(\hat y_i^{\rm OOB}\).", "b1"),
+    ("code", r"raw = '\rm OOB'", None),
+    ("text", r"Команда \rm в учебном примере. Формула \(X_{\textrm{new}}\).", None),
+    ("math", "\\left\\lmoustache x\\right\\rmoustache % \\rm\n", None),
+    ("math", r"\begin{aligned}x\\rm\end{aligned}", None),
+])
+def test_roman_label_check_uses_tex_tokens_and_renderable_fields(kind, content, expected):
+    draft = {"chapters": [{"blocks": [{"id": "b1", "kind": kind, "content": content}]}], "glossary": []}
+    assert rendering.legacy_rm_location(draft) == expected
+
+
+@pytest.mark.parametrize("field", ["term", "definition"])
+def test_roman_label_check_covers_glossary_inline_math(field):
+    entry = {"term": "OOB", "definition": "Прогноз вне выборки", field: r"\(y^{\rm OOB}\)"}
+    assert rendering.legacy_rm_location({"chapters": [], "glossary": [entry]}) == f"glossary[0].{field}"
+
+
+@pytest.mark.parametrize("old_formula,other_prompt_change,calls", [
+    (r"y^{\textrm{OOB}}", False, 0), (r"y^{\rm OOB}", False, 1), (r"y^{\textrm{OOB}}", True, 1),
+])
+def test_resume_reuses_only_compatible_prior_chapter_drafts(
+        tmp_path, monkeypatch, old_formula, other_prompt_change, calls):
+    prepare_job(tmp_path)
+    correct = r"y^{\textrm{OOB}}"
+    old_prompt = notes.INSTRUCTIONS.replace(notes._ROMAN_LABEL_RULE, "")
+    with monkeypatch.context() as previous:
+        previous.setattr(notes, "INSTRUCTIONS", old_prompt + ("\nOther instruction" if other_prompt_change else ""))
+        notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=Client(correct))
+    path = tmp_path / "checkpoints/notes/ch001.json"
+    saved = read_json(path)
+    saved["result"]["chapters"][0]["blocks"][1]["content"] = old_formula
+    write_json(path, saved)
+
+    resumed = Client(correct)
+    notes.generate_notes(tmp_path, tmp_path / "auth", order="chronological", client=resumed)
+    assert len(resumed.calls) == calls
+    updated = read_json(path)
+    assert updated["fingerprint"] != saved["fingerprint"]
+    assert updated["result"]["chapters"][0]["blocks"][1]["content"] == correct
+    if not calls:
+        assert updated["seconds"] == saved["seconds"]
+
+
 @pytest.fixture(autouse=True)
 def retry_delays(monkeypatch):
     delays = []

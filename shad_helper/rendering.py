@@ -26,6 +26,7 @@ class LatexCompilationError(RenderError):
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 _COMMAND = re.compile(r"\\([A-Za-z@]+|.)", re.DOTALL)
+_INLINE_MATH = re.compile(r"\\\((.*?)\\\)", re.DOTALL)
 _MAX_TEX_BYTES = 2_000_000
 # Public formula commands from core LaTeX's fontmath.ltx (fontdef.dtx), TeX's
 # eight math atom classes, and amsmath with its amstext/amsopn/amsbsy dependencies.
@@ -134,7 +135,7 @@ def _prose(value: str) -> str:
     """Escape prose while retaining the only supported inline math delimiter."""
     parts = []
     previous = 0
-    for match in re.finditer(r"\\\((.*?)\\\)", value, re.DOTALL):
+    for match in _INLINE_MATH.finditer(value):
         plain = value[previous:match.start()]
         if r"\(" in plain or r"\)" in plain:
             raise RenderError("Unbalanced inline math delimiters")
@@ -184,6 +185,27 @@ def _uncomment(source: str) -> str:
                     break
         lines.append(line)
     return "\n".join(lines)
+
+
+def legacy_rm_location(notes: dict) -> str | None:
+    """Find the obsolete font switch only where chapter content executes as TeX."""
+    def uses_rm(value, *, prose):
+        if r"\rm" not in value:
+            return False
+        formulas = _INLINE_MATH.findall(value) if prose else (value,)
+        return any("rm" in _COMMAND.findall(_uncomment(formula)) for formula in formulas)
+
+    for chapter in notes["chapters"]:
+        for block in chapter["blocks"]:
+            kind = block["kind"]
+            prose = kind in _PROSE_KINDS
+            if (prose or kind in {"math", "diagram"}) and uses_rm(block["content"], prose=prose):
+                return block["id"]
+    for index, entry in enumerate(notes["glossary"]):
+        for field in ("term", "definition"):
+            if uses_rm(entry[field], prose=True):
+                return f"glossary[{index}].{field}"
+    return None
 
 
 def _validate_commands(source: str, *, diagram: bool = False, project: bool = False) -> None:

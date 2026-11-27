@@ -23,6 +23,7 @@ from .jobs import (
     validate_evidence,
     write_json,
 )
+from .rendering import legacy_rm_location
 from .run_diagnostics import record_requests, record_run, request_operation, timed_step
 from .shared_figures import SharedFigures
 
@@ -148,6 +149,10 @@ math — выражение LaTeX без \[\] и без $$; code — точны�
 В названиях лекции/глав, topic и caption описывай понятия словами, без формул.
 Обычный русский текст и пунктуацию сохраняй в UTF-8; точный код и его строки не меняй.
 """
+_ROMAN_LABEL_RULE = r"""Для текстовых меток прямым шрифтом в формулах используй \textrm{...}, в том числе
+в индексах и степенях. Пиши \hat y_i^{\textrm{OOB}} и X_{\textrm{new}}. Команда \rm запрещена
+даже при копировании формулы из источника. Проверь также формулы в глоссарии и подписях диаграмм.
+"""
 _FIGURE_SELECTION = r"""Для схемы без исходного изображения допустим diagram — полный tikzpicture, при необходимости с PGFPlots; никаких input,
 includegraphics, внешних файлов, shell-команд или Lua. Строй диаграммы только
 по явно описанным в источниках связям и подписям.
@@ -200,7 +205,8 @@ _NOTES_END = """Все ID — до 80 символов: ASCII буквы, циф
 буквы или цифры и используй префикс главы.
 Ответ — только JSON по приложенной схеме, без Markdown оград и комментариев.
 """
-_NOTES_PROMPT = _NOTES_START + _CANDIDATE_IMAGES + _NOTES_BODY + _FIGURE_SELECTION + _NOTES_END
+_NOTES_PROMPT = (_NOTES_START + _CANDIDATE_IMAGES + _NOTES_BODY + _ROMAN_LABEL_RULE
+                 + _FIGURE_SELECTION + _NOTES_END)
 INSTRUCTIONS = _NOTES_PROMPT.replace("{block_order}", _CHRONOLOGY)
 LOGICAL_INSTRUCTIONS = _NOTES_PROMPT.replace("{block_order}", "")
 _SHARED_FIGURES = """Для этой главы набор рисунков уже проверен. Используй каталог shared_figures.
@@ -503,7 +509,9 @@ def validate_notes(value: dict, evidence: dict, resolutions: dict | None = None,
 
 
 def _validate_evidence(notes: dict, evidence: dict, resolutions: dict | None = None) -> dict:
-    """Enforce lecture provenance and user-controlled uncertainty resolution."""
+    """Validate chapter content, lecture provenance and user-controlled uncertainty resolution."""
+    if location := legacy_rm_location(notes):
+        raise LegacyRomanCommand(fr"{location}: замени \rm на \textrm{{...}} с текстом метки в фигурных скобках.")
     known = evidence_index(evidence)
     start, end = lecture_bounds(evidence)
     for chapter in notes["chapters"]:
@@ -619,6 +627,10 @@ class UnverifiedCitedDrawing(ValueError):
     """The draft can be retried with a different cited view of the same drawing."""
 
 
+class LegacyRomanCommand(ValueError):
+    """The model must regenerate the label with an explicit text argument."""
+
+
 def _validate_chapter_reply(reply: dict, evidence: dict, chapter: dict,
                             resolutions: dict | None = None, *,
                             previous: list[dict] | None = None, figure_refs=None, recovery=None) -> dict:
@@ -687,8 +699,11 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
     schema = LectureNotes.model_json_schema()
     context = json.loads(text)
     images = _chapter_images(job, evidence, context) if job is not None else []
+    roman_feedback = ""
     for attempt in range(4):
         instructions = _instructions(order, context)
+        if roman_feedback:
+            instructions += "\n" + roman_feedback
         if drawing_feedback:
             text = json.dumps({**context, "cited_drawing_feedback": drawing_feedback}, ensure_ascii=False)
             instructions += ("\nСохрани учебный рисунок и ссылки на него. Учитывай cited_drawing_feedback. "
@@ -724,6 +739,8 @@ def _generate_chapter(client, text: str, evidence: dict, chapter: dict,
             status = {"status": "failed", "error_type": type(exc).__name__}
             if isinstance(exc, UnverifiedCitedDrawing):
                 drawing_feedback = status["error"] = str(exc)
+            elif isinstance(exc, LegacyRomanCommand):
+                roman_feedback = status["error"] = str(exc)
             elif isinstance(exc, RenderError):
                 status["error"] = str(exc)
             else:
@@ -1001,6 +1018,15 @@ class ChapterDrafts:
                                      drawing_feedback=drawing_feedback)
 
         try:
+            # The previous prompt differs only in Roman label spelling. Its accepted
+            # draft is reusable if it already satisfies the new constraint.
+            path = self.workspace / "checkpoints" / f"{key}.json"
+            if path.is_file() and _ROMAN_LABEL_RULE in instructions:
+                saved = read_json(path)
+                old_inputs = dict(signature_inputs, instructions=instructions.replace(_ROMAN_LABEL_RULE, "", 1))
+                if (saved.get("fingerprint") == fingerprint(old_inputs)
+                        and legacy_rm_location(saved["result"]) is None):
+                    write_json(path, dict(saved, fingerprint=fingerprint(signature_inputs)))
             part = checkpoint(self.workspace, key, signature_inputs, generate)
             if not requests.exists() and shared is None and evidence.get("schema_version") == VIDEO_EVIDENCE_VERSION:
                 frames = {v["id"] for v in context["visuals"]}
@@ -1010,7 +1036,6 @@ class ChapterDrafts:
                             recovery=(job, client, handoff / "verification" / chapter["id"]))
                     except UnverifiedCitedDrawing as error:
                         repaired = generate(str(error))
-                    path = self.workspace / "checkpoints" / f"{key}.json"
                     record = read_json(path)
                     if record["fingerprint"] == fingerprint(signature_inputs) and record["result"] == part:
                         write_json(path, dict(record, result=repaired))
