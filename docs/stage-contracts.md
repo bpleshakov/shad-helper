@@ -658,32 +658,44 @@ and processes frames sequentially. It exits after writing
 no frames, extraction does not start the worker.
 
 Recognition uses thinking disabled, temperature zero, a 2,200,000-pixel ceiling,
-and an initial output limit of 2,048 tokens. Invalid or truncated JSON receives
-one retry with a corrective prompt and a 4,096-token limit. Both attempts use
-the same source frame. A response that still fails becomes an `incomplete`
-frame with an unknown full-frame illustration candidate; extraction continues with
-the other frames. Notes can exclude it explicitly if no instructional figure is present.
+and an initial output limit of 2,048 tokens. When the only defect is a missing
+`formulas` list or one invalid illustration box, the worker asks for just that
+field using the same source image, then validates the entire corrected frame.
+The box correction requests integer coordinates on a 0–1,000 scale and converts
+them to frame fractions. Other invalid or truncated responses receive a full
+corrective retry. Either retry has a 4,096-token limit. A response that still
+fails becomes an `incomplete` frame with an unknown full-frame illustration
+candidate. Extraction continues with the other frames. Notes can exclude the
+candidate explicitly if no instructional figure is present.
 Model-loading, inference, and worker-process failures propagate instead.
 
 For slides and physical or digital whiteboards, the prompt requests readable
 text, exact LaTeX formulas, and diagram descriptions with labels and relationships.
-Notebook frames contribute theory, concepts, formulas, and meaningful plots;
-program code, service output, and application interface are excluded. Hidden or
+When the model attaches string lists of labels or relationships to an illustration,
+the worker preserves them in that illustration's description. Notebook frames
+contribute theory, concepts, formulas, and meaningful plots. The prompt excludes
+program code, service output, and the application interface. Hidden or
 unreadable fragments are described explicitly rather than reconstructed.
 
 The response contains `items` and aggregate `diagnostics`. Each response item
 preserves its local input fields and adds `content` and `diagnostics`. `content`
-contains `kind`, `text`, `formulas`, `diagrams`, and `unreadable`; these become the
-clean visual fields below. Per-item diagnostics contain `status` and `attempts`.
-Attempts include raw output, output limits, generation metrics, and validation
-errors when present. Aggregate diagnostics include model/revision, settings,
-package versions, elapsed and load times, and fresh/cached item counts.
+contains `kind`, `text`, `formulas`, `diagrams`, `illustrations`, and `unreadable`.
+Per-item diagnostics contain `status` and `attempts`.
+Attempts include raw output, output limits, generation metrics, validation
+errors when present, and the prompt for a field correction. Aggregate diagnostics
+include model/revision, settings, package versions, elapsed and load times,
+fresh/cached item counts, and `inference_calls` for this worker run.
 
-`diagnostics/vision/<frame ID>.json` preserves the latest attempts and their
-input fingerprint even when extraction is incomplete. Successful frame results
-are checkpointed at `checkpoints/vision/<frame ID>.json`; incomplete results
-are retried on a later extraction. The checkpoint fingerprint includes image
-bytes, model/revision, both prompts, generation settings, and package versions.
+`diagnostics/vision/<frame ID>.json` preserves raw attempts and their input
+fingerprint even when extraction is incomplete. Successful frame results are
+checkpointed at `checkpoints/vision/<frame ID>.json`. For a missing checkpoint,
+the worker revalidates matching raw attempts before loading the model. A valid
+saved answer records its one-based `reused_attempt` index. A saved full frame
+answer that still fails can be followed by one new corrective call on resume.
+If a focused correction already failed, the next retry requests the full frame.
+The checkpoint fingerprint includes image bytes, model/revision, the full
+extraction and retry prompts, generation settings, and package versions.
+Replaying a raw field correction also requires a matching field prompt.
 Changing the vision preset invalidates visual inference without invalidating
 matching audio, ASR, or selection checkpoints.
 
@@ -1991,7 +2003,7 @@ and they should not be edited to change lecture content.
 | Correct generated content through JSON | Edit a note response and use `--import` | Revalidates provenance and rewrites generated project files |
 | Correct layout or content directly in TeX | Edit declared project sources, then render | Rendering preserves edits within supported TeX rules |
 | Record a verified issue correction | Use `review --resolve ... --resolution ...` | Updates issue state, resolution ledger, and eligible review metadata |
-| Inspect or change extraction diagnostic data | Read or edit `extraction-diagnostics.json` or local vision attempt files | No effect on synthesis, note review, resolution matching, or rendering |
+| Inspect extraction diagnostic data | Read `extraction-diagnostics.json` or local vision attempt files | Vision can revalidate matching raw attempts to recover missing checkpoints on re-extraction |
 | Change transcript export | Edit `transcript.json`, SRT, or VTT | Inspection copy changes; synthesis evidence does not |
 | Change cached stage output | Do not edit checkpoints | Use source corrections, re-extraction, import, or `--rebuild` instead |
 

@@ -11,7 +11,11 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from .illustrations import ILLUSTRATION_POLICY_VERSION, validate_illustration_observation
+from .illustrations import (
+    ILLUSTRATION_POLICY_VERSION,
+    InvalidIllustrationBox,
+    validate_illustration_observation,
+)
 from .jobs import checkpoint, fingerprint, read_json, sha256_file, write_json
 
 MAX_PIXELS = 2_200_000  # Preserve 1080p, including the processor's patch alignment.
@@ -58,23 +62,73 @@ RETRY_PROMPT = r'''
 каждый обратный слеш LaTeX в JSON удваивай: например, "\\theta", "\\frac{a}{b}".'''
 
 
+def _decode(raw: str):
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*\n?(.*?)\n?```\s*", raw, re.DOTALL)
+    return json.loads(fenced.group(1) if fenced else raw)
+
+
+class _FieldRepair(ValueError):
+    """A complete frame response needs one field checked against the source image."""
+
+    def __init__(self, content: dict, *, figure: int | None = None):
+        self.content = content
+        self.figure = figure
+        self.field = "formulas" if figure is None else "box"
+        super().__init__("Missing visual evidence formulas" if figure is None
+                         else "Invalid illustration box")
+
+    def prompt(self) -> str:
+        if self.figure is None:
+            return ('Есть ли на кадре математические формулы? Перепиши видимые выражения и уравнения '
+                    'в LaTeX. Названия методов, программные идентификаторы, обычный текст и числа '
+                    'на делениях осей пропусти. Если на кадре только график и текст без формул, '
+                    'верни {"formulas":[]}. Иначе верни только JSON {"formulas":["выражение LaTeX"]}. '
+                    'Экранируй обратные слеши. Не угадывай скрытые символы.')
+        figure = self.content["illustrations"][self.figure]
+        description = json.dumps(figure["description"], ensure_ascii=False)
+        return (f'Найди на кадре иллюстрацию с описанием {description}. Если экран дублируется, '
+                'выбери наиболее читаемую копию. Выдели только этот рисунок с его осями и подписями. '
+                'Верни только JSON {"box":[лево,верх,право,низ]} в целых числах от 0 до 1000. '
+                'Это координаты на ВСЁМ кадре, от [0,0] слева сверху до [1000,1000] справа снизу. '
+                'Если рисунок нельзя локализовать, верни {"box":null}.')
+
+    def apply(self, raw: str) -> dict:
+        patch = _decode(raw)
+        if not isinstance(patch, dict) or set(patch) != {self.field}:
+            raise ValueError(f"Expected a correction containing only {self.field}")
+        content = copy.deepcopy(self.content)
+        if self.figure is None:
+            content["formulas"] = patch["formulas"]
+        else:
+            box = patch["box"]
+            if (not isinstance(box, list) or len(box) != 4
+                    or any(type(n) is not int or not 0 <= n <= 1000 for n in box)):
+                raise ValueError("Expected four integer box coordinates between 0 and 1000")
+            content["illustrations"][self.figure]["box"] = [n / 1000 for n in box]
+        return _validate_content(content)
+
+
 def parse_output(raw: str) -> dict:
     """Validate visual evidence, allowing an omitted list of unreadable regions."""
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*\n?(.*?)\n?```\s*", raw, re.DOTALL)
-    content = json.loads(fenced.group(1) if fenced else raw)
+    return _validate_content(_decode(raw))
+
+
+def _validate_content(content: dict) -> dict:
     unreadable_omitted = isinstance(content, dict) and "unreadable" not in content
     if unreadable_omitted:
         content["unreadable"] = []
-    if (not isinstance(content, dict)
-            or set(content) != {"kind", "text", "formulas", "diagrams", "illustrations", "unreadable"}
+    required = {"kind", "text", "diagrams", "illustrations", "unreadable"}
+    if (not isinstance(content, dict) or content.keys() - {"formulas"} != required
             or not isinstance(content["kind"], str)
             or content["kind"] not in {"slides", "whiteboard", "notebook", "other"}
             or not isinstance(content["text"], str)):
         raise ValueError("Invalid visual evidence object")
+    # Ask for a single field only after the rest of the frame has passed validation.
+    repair = None if "formulas" in content else _FieldRepair(content)
     for key in ("formulas", "unreadable"):
-        if not _strings(content[key]):
+        if key in content and not _strings(content[key]):
             raise ValueError(f"Invalid visual evidence {key}")
-    if any(ord(char) < 32 for formula in content["formulas"] for char in formula):
+    if any(ord(char) < 32 for formula in content.get("formulas", []) for char in formula):
         raise ValueError("Control character in formula; escape LaTeX backslashes in JSON")
     if not isinstance(content["diagrams"], list):
         raise ValueError("Invalid visual evidence diagrams")  # noqa: TRY004 - invalid wire format
@@ -87,8 +141,25 @@ def parse_output(raw: str) -> dict:
             raise ValueError("Invalid visual evidence diagram")
     if not isinstance(content["illustrations"], list):
         raise ValueError("Invalid visual evidence illustrations")  # noqa: TRY004 - invalid wire format
-    for illustration in content["illustrations"]:
-        validate_illustration_observation(illustration)
+    for index, illustration in enumerate(content["illustrations"]):
+        if not isinstance(illustration, dict):
+            raise ValueError("Invalid illustration observation")  # noqa: TRY004 - invalid wire format
+        details = []
+        for key, title, separator in (("labels", "Подписи", ", "),
+                                      ("relationships", "Связи", "; ")):
+            values = illustration.pop(key, [])
+            if not _strings(values):
+                raise ValueError(f"Invalid illustration {key}")
+            if values:
+                details.append(f"{title}: {separator.join(values)}")
+        try:
+            validate_illustration_observation(illustration)
+        except InvalidIllustrationBox as error:
+            if repair is not None:
+                raise ValueError("Multiple invalid visual evidence fields") from error
+            repair = _FieldRepair(content, figure=index)
+        if details:
+            illustration["description"] = "\n".join([illustration["description"], *details])
     if unreadable_omitted and content["kind"] == "whiteboard" and not content["illustrations"]:
         # Keep an unlocalized drawing available for pixel inspection alongside the recovered text.
         descriptions = [d["description"].strip() for d in content["diagrams"]
@@ -96,6 +167,8 @@ def parse_output(raw: str) -> dict:
         if descriptions:
             content["illustrations"].append({"source_kind": "unknown", "box": [0, 0, 1, 1],
                                              "description": " ".join(descriptions)})
+    if repair is not None:
+        raise repair
     return content
 
 
@@ -126,7 +199,8 @@ class _MLXRuntime:
 
         return infer_video(self, items, max_tokens, retry=retry)
 
-    def infer(self, image: str, max_tokens: int, *, retry: bool = False) -> tuple[str, dict]:
+    def infer(self, image: str, max_tokens: int, *, retry: bool = False,
+              repair_prompt: str | None = None) -> tuple[str, dict]:
         from mlx_vlm import generate
         from mlx_vlm.prompt_utils import apply_chat_template
         from mlx_vlm.utils import prepare_inputs, should_add_special_tokens
@@ -134,7 +208,7 @@ class _MLXRuntime:
 
         started = time.monotonic()
         prompt = apply_chat_template(
-            self.processor, self.model.config, PROMPT + (RETRY_PROMPT if retry else ""),
+            self.processor, self.model.config, repair_prompt or (PROMPT + (RETRY_PROMPT if retry else "")),
             num_images=1, enable_thinking=False,
         )
         inputs = prepare_inputs(
@@ -178,6 +252,21 @@ class _InvalidOutput(ValueError):
         self.attempts = attempts
 
 
+def _saved_attempts(path: Path, signature: dict) -> list[dict]:
+    try:
+        saved = read_json(path)
+    except (FileNotFoundError, ValueError):
+        return []
+    if (not isinstance(saved, dict) or saved.get("fingerprint") != fingerprint(signature)
+            or saved.get("inputs") != signature or not isinstance(saved.get("attempts"), list)):
+        return []
+    limits = (signature["settings"]["max_tokens"], signature["settings"]["retry_max_tokens"])
+    return [attempt for attempt in saved["attempts"]
+            if isinstance(attempt, dict) and isinstance(attempt.get("raw"), str)
+            and type(attempt.get("max_tokens")) is int and attempt["max_tokens"] in limits
+            and type(attempt.get("generation_tokens", 0)) is int]
+
+
 def run(request: dict, *, emit=None, notify=None) -> dict:
     mode = request.get("mode", "frames")
     if mode not in ("frames", "video"):
@@ -209,9 +298,24 @@ def run(request: dict, *, emit=None, notify=None) -> dict:
     runtime = None
     model_load_seconds = 0.0
     fresh_items = 0
+    inference_calls = 0
+
+    def validate_attempt(attempt, repair, frame_count):
+        reason = attempt.get("finish_reason")
+        tokens = attempt.get("generation_tokens")
+        if not reason and (type(tokens) is not int or tokens < 0):
+            raise ValueError("Cannot verify visual output length")
+        if reason == "length" or (not reason and tokens >= attempt["max_tokens"]):
+            raise ValueError("Visual output reached the token limit")
+        if "repair_prompt" in attempt:
+            if repair is None or attempt["repair_prompt"] != repair.prompt():
+                raise ValueError("Field correction does not match the original response")
+            return repair.apply(attempt["raw"])
+        if video_mode:
+            return parse_video_output(attempt["raw"], frame_count)
+        return parse_output(attempt["raw"])
 
     def process(batch):
-        nonlocal runtime, model_load_seconds, fresh_items
         item = batch[0]
         item_id = item["id"]
         for frame in batch:
@@ -229,43 +333,65 @@ def run(request: dict, *, emit=None, notify=None) -> dict:
                 {"id": frame["id"], "timestamp": frame["timestamp"],
                  "sha256": sha256_file(Path(frame["image"]))} for frame in batch])
 
-        def persist_attempts(status, attempts):
-            write_json(job / "diagnostics" / stage / f"{item_id}.json", {
+        diagnostic_path = job / "diagnostics" / stage / f"{item_id}.json"
+
+        def persist_attempts(status, attempts, **extra):
+            diagnostics = {"status": status, "attempts": attempts, **extra}
+            write_json(diagnostic_path, {
                 "fingerprint": fingerprint(signature), "inputs": signature, "item": item,
-                "status": status, "attempts": attempts,
+                **diagnostics,
                 **({"frames": batch} if video_mode else {}),
             })
+            return diagnostics
 
         def action():
-            nonlocal runtime, model_load_seconds, fresh_items
+            nonlocal runtime, model_load_seconds, fresh_items, inference_calls
+            repair = None
+            base = None
+            saved = _saved_attempts(diagnostic_path, signature)
+            for index, attempt in enumerate(saved, 1):
+                try:
+                    content = validate_attempt(attempt, repair, len(batch))
+                except _FieldRepair as error:
+                    if not video_mode and repair is None and "repair_prompt" not in attempt:
+                        repair, base = error, attempt
+                except (ValueError, TypeError):
+                    continue
+                else:
+                    return {"content": content, "diagnostics": persist_attempts(
+                        "complete", saved, reused_attempt=index)}
+
+            # In frame mode a matching failed extraction can serve as the first attempt.
+            if base is None and not video_mode:
+                base = next((attempt for attempt in saved if "repair_prompt" not in attempt), None)
+            attempts = [base] if base is not None else []
+            focused_failed = repair is not None and any(
+                attempt.get("repair_prompt") == repair.prompt() for attempt in saved)
             if runtime is None:
                 load_started = time.monotonic()
                 runtime = _load_runtime(model_id, revision)
                 model_load_seconds = time.monotonic() - load_started
             fresh_items += len(batch)
-            attempts = []
-            for attempt_index, limit in enumerate((max_tokens, retry_max_tokens)):
-                raw, metrics = (runtime.infer_video(batch, limit, retry=bool(attempt_index))
-                                if video_mode else
-                                runtime.infer(item["image"], limit, retry=bool(attempt_index)))
-                attempt = {**metrics, "max_tokens": limit, "raw": raw}
+            for limit in ((retry_max_tokens,) if attempts else (max_tokens, retry_max_tokens)):
+                retry = bool(attempts)
+                options = {"repair_prompt": repair.prompt()} if repair and not focused_failed else {}
+                if retry and notify:
+                    notify("retry", item_id)
+                inference_calls += 1
+                raw, metrics = (runtime.infer_video(batch, limit, retry=retry) if video_mode else
+                                runtime.infer(item["image"], limit, retry=retry, **options))
+                attempt = {**metrics, "max_tokens": limit, "raw": raw, **options}
                 attempts.append(attempt)
                 persist_attempts("validating", attempts)
                 try:
-                    if (metrics.get("finish_reason") == "length"
-                            or (not metrics.get("finish_reason")
-                                and metrics.get("generation_tokens", 0) >= limit)):
-                        raise ValueError("Visual output reached the token limit")
-                    content = (parse_video_output(raw, len(batch)) if video_mode
-                               else parse_output(raw))
-                    persist_attempts("complete", attempts)
-                    return {"content": content,
-                            "diagnostics": {"status": "complete", "attempts": attempts}}
+                    content = validate_attempt(attempt, repair, len(batch))
                 except (ValueError, TypeError) as error:
+                    if not video_mode and isinstance(error, _FieldRepair):
+                        repair = error
                     attempt["error"] = str(error)
-                    persist_attempts("incomplete" if attempt_index else "retry_pending", attempts)
-                    if not attempt_index and notify:
-                        notify("retry", item_id)
+                    persist_attempts("incomplete" if retry else "retry_pending", attempts)
+                else:
+                    return {"content": content, "diagnostics": persist_attempts("complete", attempts)}
             raise _InvalidOutput(attempts)
 
         try:
@@ -312,6 +438,7 @@ def run(request: dict, *, emit=None, notify=None) -> dict:
     return {"items": items, "diagnostics": {
         "model": model_id, "revision": revision, "settings": settings, "packages": packages,
         "seconds": time.monotonic() - started, "model_load_seconds": model_load_seconds,
+        "inference_calls": inference_calls,
         "fresh_items": fresh_items, "cached_items": len(items) - fresh_items,
         **({"mode": mode, "batches": len(batches)} if video_mode else {}),
     }}

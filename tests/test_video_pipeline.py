@@ -357,18 +357,16 @@ def test_novelty_filter_skips_inference_for_lecturer_motion_and_resumes(pipeline
     factory.assert_called_once()
 
 
-def test_illustration_crops_persist_and_legacy_jobs_upgrade_without_retranscription(pipeline):
-    evidence = run(pipeline)
+def test_illustration_crops_persist_and_legacy_jobs_upgrade_without_retranscription(pipeline, monkeypatch):
+    with monkeypatch.context() as legacy_worker:
+        legacy_worker.setattr(vision_worker, "PROMPT", "legacy prompt")
+        evidence = run(pipeline)
     legacy = {**evidence, "schema_version": 4}
     for visual in legacy["visuals"]:
         visual.pop("illustrations")
     write_json(pipeline.job / "evidence.json", legacy)
     write_json(pipeline.job / "extraction-config.json", {
         "schema_version": 4, "pipeline": "audio_video", "vision_model": "35b"})
-    for checkpoint in (pipeline.job / "checkpoints/vision").glob("*.json"):
-        value = read_json(checkpoint)
-        value["fingerprint"] = "legacy prompt"
-        write_json(checkpoint, value)
     content = {**CONTENT, "illustrations": [
         {"source_kind": "drawn", "box": [0.1, 0.1, 0.5, 0.9], "description": "Стрелка"},
         {"source_kind": "printed", "box": [0.5, 0.1, 0.9, 0.9], "description": "График"},
@@ -379,6 +377,7 @@ def test_illustration_crops_persist_and_legacy_jobs_upgrade_without_retranscript
     assert pipeline.transcribe.call_count == 1
     assert pipeline.scan.call_count == 1
     assert pipeline.native.call_count == 2
+    assert read_json(pipeline.job / "extraction-diagnostics.json")["vision"]["inference_calls"] == 2
     for visual in upgraded["visuals"]:
         assert len(visual["illustrations"]) == 2
         for observation in visual["illustrations"]:

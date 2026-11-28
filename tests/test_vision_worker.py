@@ -44,6 +44,19 @@ class ParseOutputTests(unittest.TestCase):
         self.assertEqual(vision_worker.parse_output(raw), CONTENT)
         self.assertEqual(vision_worker.parse_output(f"```json\n{raw}\n```"), CONTENT)
 
+    def test_illustration_labels_and_relationships_stay_with_their_figure(self):
+        figure = CONTENT["illustrations"][0]
+        annotated = {**figure, "labels": ["A", "B"], "relationships": ["A → B"]}
+        content = {**CONTENT, "illustrations": [figure, annotated]}
+        parsed = vision_worker.parse_output(json.dumps(content))
+        self.assertEqual(parsed["illustrations"], [figure, {
+            **figure, "description": figure["description"] + "\nПодписи: A, B\nСвязи: A → B",
+        }])
+        self.assertEqual(parsed["diagrams"], CONTENT["diagrams"])
+        for bad in ({"labels": "A"}, {"relationships": [1]}, {"description": ""}, {"axes": []}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                vision_worker.parse_output(json.dumps({**CONTENT, "illustrations": [{**annotated, **bad}]}))
+
     def test_reject_extra_text_invalid_types_and_unknown_fields(self):
         raw, _ = response()
         values = [f"Here is JSON: {raw}", raw[:-1], "null", "[]", "{}"]
@@ -106,6 +119,7 @@ class VisionWorkerTests(unittest.TestCase):
         resumed = vision_worker.run(self.request)
         self.assertEqual(resumed["items"], first["items"])
         self.assertEqual(resumed["diagnostics"]["cached_items"], 2)
+        self.assertEqual(resumed["diagnostics"]["inference_calls"], 0)
         self.assertEqual(resumed["diagnostics"]["model_load_seconds"], 0.0)
         self.loader.assert_not_called()
         self.runtime.infer.assert_not_called()
@@ -123,10 +137,110 @@ class VisionWorkerTests(unittest.TestCase):
     def test_invalid_box_uses_existing_retry(self):
         invalid = {**CONTENT, "illustrations": [{**CONTENT["illustrations"][0],
                                                  "box": [-1, 0, 1, 1]}]}
-        self.runtime.infer.side_effect = [response(invalid), response()]
+        self.runtime.infer.side_effect = [response(invalid), response({"box": [100, 200, 800, 900]})]
         item = vision_worker.run(self.request)["items"][0]
         self.assertEqual(item["content"], CONTENT)
         self.assertEqual(len(item["diagnostics"]["attempts"]), 2)
+        prompt = self.runtime.infer.call_args.kwargs["repair_prompt"]
+        self.assertIn(CONTENT["illustrations"][0]["description"], prompt)
+        self.assertNotIn(CONTENT["text"], prompt)
+
+    def test_resume_revalidates_historical_answers_before_loading_the_model(self):
+        path = self.root / "job/diagnostics/vision/v0001.json"
+        self.runtime.infer.return_value = ("broken", {})
+        vision_worker.run(self.request)
+        archive = vision_worker.read_json(path)
+        annotated = {**CONTENT, "illustrations": [{**CONTENT["illustrations"][0], "labels": ["X"]}]}
+        raw, metrics = response(annotated)
+        archive["attempts"][1].update(metrics, raw=raw, error="Invalid illustration observation")
+        vision_worker.write_json(path, archive)
+        self.loader.reset_mock()
+        result = vision_worker.run(self.request)
+        self.loader.assert_not_called()
+        self.assertEqual(result["diagnostics"]["cached_items"], 1)
+        self.assertEqual(result["diagnostics"]["inference_calls"], 0)
+        item = result["items"][0]
+        self.assertEqual(item["content"]["illustrations"][0]["description"],
+                         CONTENT["illustrations"][0]["description"] + "\nПодписи: X")
+        self.assertEqual(item["diagnostics"]["reused_attempt"], 2)
+        self.assertEqual(vision_worker.read_json(path)["attempts"], archive["attempts"])
+        self.assertEqual(vision_worker.run(self.request)["items"], [item])
+        self.loader.assert_not_called()
+
+    def test_resume_repairs_only_missing_formulas_and_can_replay_the_patch(self):
+        incomplete = dict(CONTENT)
+        del incomplete["formulas"]
+        self.runtime.infer.side_effect = [response(incomplete), KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            vision_worker.run(self.request)
+        self.runtime.infer.reset_mock()
+        self.runtime.infer.side_effect = [response({"formulas": CONTENT["formulas"]})]
+        result = vision_worker.run(self.request)
+        self.runtime.infer.assert_called_once()
+        self.assertIn("formulas", self.runtime.infer.call_args.kwargs["repair_prompt"])
+        self.assertTrue(self.runtime.infer.call_args.kwargs["retry"])
+        self.assertEqual(result["items"][0]["content"], CONTENT)
+        self.assertEqual(result["diagnostics"]["fresh_items"], 1)
+        self.assertEqual(result["diagnostics"]["inference_calls"], 1)
+        (self.root / "job/checkpoints/vision/v0001.json").unlink()
+        self.loader.reset_mock()
+        self.assertEqual(vision_worker.run(self.request)["items"][0]["content"], CONTENT)
+        self.loader.assert_not_called()
+
+    def test_bad_patch_cannot_overwrite_other_fields_or_complete_the_frame(self):
+        incomplete = dict(CONTENT)
+        del incomplete["formulas"]
+        self.runtime.infer.side_effect = [response(incomplete), response({"formulas": [], "text": "lost"})]
+        item = vision_worker.run(self.request)["items"][0]
+        self.assertEqual(item["diagnostics"]["status"], "incomplete")
+        self.assertEqual(self.runtime.infer.call_count, 2)
+        self.assertFalse((self.root / "job/checkpoints/vision/v0001.json").exists())
+        self.runtime.infer.reset_mock()
+        self.runtime.infer.side_effect = [response()]
+        resumed = vision_worker.run(self.request)["items"][0]
+        self.assertEqual(resumed["content"], CONTENT)
+        self.runtime.infer.assert_called_once()
+        self.assertNotIn("repair_prompt", self.runtime.infer.call_args.kwargs)
+
+    def test_focus_requires_one_defect_and_checks_the_repaired_box(self):
+        figure = {**CONTENT["illustrations"][0], "box": [0.5, 0, 0.5, 1]}
+        invalid = {**CONTENT, "illustrations": [figure]}
+        for box in (None, [1, 2, 1, 5], [0, 1, 1200, 2], [True, 1, 2, 3]):
+            with self.subTest(box=box):
+                self.request["revision"] += "x"
+                self.runtime.infer.side_effect = [response(invalid), response({"box": box})]
+                item = vision_worker.run(self.request)["items"][0]
+                self.assertEqual(item["diagnostics"]["status"], "incomplete")
+                self.assertFalse((self.root / "job/checkpoints/vision/v0001.json").exists())
+        del invalid["formulas"]
+        self.request["revision"] += "x"
+        self.runtime.infer.side_effect = [response(invalid), response()]
+        self.assertEqual(vision_worker.run(self.request)["items"][0]["content"], CONTENT)
+        self.assertNotIn("repair_prompt", self.runtime.infer.call_args.kwargs)
+
+    def test_archived_truncated_answers_are_never_promoted_or_patched(self):
+        self.runtime.infer.return_value = response(finish_reason="length")
+        vision_worker.run(self.request)
+        self.runtime.infer.reset_mock()
+        self.runtime.infer.side_effect = [response({**CONTENT, "text": "new"})]
+        item = vision_worker.run(self.request)["items"][0]
+        self.assertEqual(item["content"]["text"], "new")
+        self.runtime.infer.assert_called_once()
+        self.assertNotIn("repair_prompt", self.runtime.infer.call_args.kwargs)
+
+    def test_mismatched_or_damaged_diagnostics_trigger_a_new_first_pass(self):
+        path = self.root / "job/diagnostics/vision/v0001.json"
+        checkpoint = self.root / "job/checkpoints/vision/v0001.json"
+        vision_worker.run(self.request)
+        saved = vision_worker.read_json(path)
+        bad_inputs = {**saved, "inputs": {**saved["inputs"], "sha256": "another-image"}}
+        for bad in (bad_inputs, {**saved, "fingerprint": "old"}, {"attempts": ["broken"]}, None):
+            with self.subTest(bad=bad):
+                checkpoint.unlink()
+                path.write_text(json.dumps(bad) if bad is not None else "{broken")
+                self.runtime.infer.reset_mock()
+                vision_worker.run(self.request)
+                self.runtime.infer.assert_called_once_with(str(self.image), 2048, retry=False)
 
     def test_matrix_description_without_illustration_preserves_text_and_is_cached(self):
         content = {**CONTENT, "text": "Матрица признаков X и вектор ответов y.",

@@ -13,19 +13,24 @@ ILLUSTRATION_POLICY_VERSION = 2
 CROP_FRAME_MARGIN = 0.03
 
 
+class InvalidIllustrationBox(ValueError):
+    """The illustration has a description and source kind but lacks usable coordinates."""
+
+
 def validate_illustration_observation(value: dict) -> dict:
     if (not isinstance(value, dict)
             or set(value) != {"source_kind", "box", "description"}
             or value["source_kind"] not in ("drawn", "printed", "unknown")
             or not isinstance(value["description"], str)
-            or not value["description"].strip()
-            or not isinstance(value["box"], list) or len(value["box"]) != 4
+            or not value["description"].strip()):
+        raise ValueError("Invalid illustration observation")
+    if (not isinstance(value["box"], list) or len(value["box"]) != 4
             or any(type(number) not in (int, float) or not math.isfinite(number)
                    or not 0 <= number <= 1 for number in value["box"])):
-        raise ValueError("Invalid illustration observation")
+        raise InvalidIllustrationBox("Invalid illustration box")
     x0, y0, x1, y1 = value["box"]
     if x0 >= x1 or y0 >= y1:
-        raise ValueError("Invalid illustration box")
+        raise InvalidIllustrationBox("Invalid illustration box")
     return value
 
 

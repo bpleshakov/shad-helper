@@ -258,8 +258,11 @@ can reuse its matching results. Video checkpoints also include the IDs, timestam
 and image hashes of every frame in the batch. Changes to media, intervals, language,
 model, or vision prompt/settings
 invalidate affected results. Deleted audio/frame artifacts are rebuilt. Interrupted
-work resumes from completed chunks/frames. Invalid vision JSON gets one retry;
-an unsuccessful frame remains explicitly `incomplete` and is retried on rerun.
+work resumes from completed chunks/frames. On rerun, Vision revalidates saved
+answers for matching inputs before loading the model. A frame missing only its
+formula list or containing one invalid illustration box gets an image-based
+retry for that field. Other invalid frame responses get a full corrective retry.
+A frame that still fails stays `incomplete`.
 In video mode, retries and checkpoints cover a batch; a malformed response leaves
 all its frames `incomplete`. Raw batch responses live in `diagnostics/vision-video/`.
 

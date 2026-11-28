@@ -363,7 +363,7 @@ def extract(media: Path, out: Path, *, language: str = "ru", start: float = 0.0,
             if not selection["items"]:
                 accept([])
                 visual_result = {"items": [], "diagnostics": {
-                    "status": "no_frames", "fresh_items": 0, "cached_items": 0}}
+                    "status": "no_frames", "fresh_items": 0, "cached_items": 0, "inference_calls": 0}}
             elif chapters is None:
                 visual_result = _vision_worker(out, request)
                 accept(visual_result["items"])
