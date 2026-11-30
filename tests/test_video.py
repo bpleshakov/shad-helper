@@ -314,6 +314,20 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual(retrieve.call_count, 3)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is not installed")
+    def test_video_selection_shows_progress_only_for_a_fresh_scan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            media = job / "still.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=white:s=64x64:r=2:d=3", "-c:v", "mpeg4", str(media)], check=True)
+            with patch("sys.stderr", new_callable=io.StringIO) as fresh:
+                select_frames(media, job, 0, 3, "media-hash")
+            self.assertIn("Video selection: 100%", fresh.getvalue())
+            with patch("sys.stderr", new_callable=io.StringIO) as cached:
+                select_frames(media, job, 0, 3, "media-hash")
+            self.assertNotIn("Video selection", cached.getvalue())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is not installed")
     def test_ffmpeg_proxy_retains_recording_timeline_with_nonzero_container_pts(self):
         with tempfile.TemporaryDirectory() as directory:
             media = Path(directory) / "offset.mp4"

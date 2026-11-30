@@ -1059,7 +1059,8 @@ def test_one_new_video_candidate_bounds_calls_and_requires_independent_pass(exam
     ("Нижние строки графика обрезаны.", 16, 80),
     ("Края графика обрезаны.", 64, 0),
 ])
-def test_recovers_missing_rows_from_recording_and_rechecks_archived_sources(example, tmp_path, detail, first, last):
+def test_recovers_missing_rows_from_recording_and_rechecks_archived_sources(
+        example, tmp_path, detail, first, last, capsys):
     pytest.importorskip("cv2")
     np = pytest.importorskip("numpy")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -1094,6 +1095,7 @@ def test_recovers_missing_rows_from_recording_and_rechecks_archived_sources(exam
 
     assert crop_id and not retry and not reason and not unusable
     assert model.complete.call_count == 4  # recheck original uncertainty, then one proposal and one check
+    assert "Video selection" not in capsys.readouterr().err
     cache = job / "illustration-crops" / crop_id
     recovery = read_json(cache / "crop.json")["inputs"]["video_recovery"]
     assert recovery["sample"]["timestamp"] == 6 and recovery["media_sha256"] == digest

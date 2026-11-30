@@ -111,7 +111,8 @@ def probe_video(media: Path) -> dict | None:
     return None
 
 
-def _proxy_frames(media: Path, metadata: dict, start: float, end: float):
+def _proxy_frames(media: Path, metadata: dict, start: float, end: float,
+                  progress: tqdm | None = None):
     """Yield actual source PTS and gray proxies without storing a proxy video."""
     import numpy as np
 
@@ -150,26 +151,24 @@ def _proxy_frames(media: Path, metadata: dict, start: float, end: float):
     reader.start()
     try:
         size = width * height
-        with tqdm(total=math.ceil(end - start), desc="Video selection", unit="s",
-                  dynamic_ncols=True) as progress:
-            while True:
-                raw = process.stdout.read(size)
-                if not raw:
-                    break
-                if len(raw) != size:
-                    raise RuntimeError("FFmpeg returned an incomplete video proxy frame.")
-                try:
-                    timestamp = timestamps.get(timeout=30)
-                except queue.Empty as error:
-                    raise RuntimeError("Timed out waiting for FFmpeg source timestamps.") from error
-                if timestamp is None:
-                    raise RuntimeError("FFmpeg did not return source timestamps for proxy frames.")
-                if start - 0.001 <= timestamp < end:
-                    yield timestamp, np.frombuffer(raw, dtype=np.uint8).reshape(height, width)
+        while True:
+            raw = process.stdout.read(size)
+            if not raw:
+                break
+            if len(raw) != size:
+                raise RuntimeError("FFmpeg returned an incomplete video proxy frame.")
+            try:
+                timestamp = timestamps.get(timeout=30)
+            except queue.Empty as error:
+                raise RuntimeError("Timed out waiting for FFmpeg source timestamps.") from error
+            if timestamp is None:
+                raise RuntimeError("FFmpeg did not return source timestamps for proxy frames.")
+            if start - 0.001 <= timestamp < end:
+                yield timestamp, np.frombuffer(raw, dtype=np.uint8).reshape(height, width)
+                if progress is not None:
                     progress.update(max(0, min(progress.total, int(timestamp - start)) - progress.n))
-            if process.wait():
-                raise RuntimeError("FFmpeg video scan failed: " + " ".join(errors))
-            progress.update(progress.total - progress.n)
+        if process.wait():
+            raise RuntimeError("FFmpeg video scan failed: " + " ".join(errors))
     finally:
         if process.poll() is None:
             process.kill()
@@ -411,7 +410,11 @@ def select_frames(media: Path, job: Path, start: float, end: float, media_hash: 
     def scan():
         began = time.monotonic()
         diagnostics = {}
-        frames, count = _select_proxy_frames(_proxy_frames(media, metadata, start, end), diagnostics)
+        with tqdm(total=math.ceil(end - start), desc="Video selection", unit="s",
+                  dynamic_ncols=True) as progress:
+            proxies = _proxy_frames(media, metadata, start, end, progress)
+            frames, count = _select_proxy_frames(proxies, diagnostics)
+            progress.update(progress.total - progress.n)
         return {"frames": frames, "proxy_frames": count, "seconds": time.monotonic() - began,
                 **diagnostics}
 
