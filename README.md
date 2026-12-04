@@ -447,6 +447,10 @@ all TeX primitives or LaTeX declarations; the same safety restrictions apply.
 The legacy symbols `\arrowvert`, `\Arrowvert`, and `\bracevert` are safe and render
 with Anki's preamble, but Notes' `unicode-math` package explicitly rejects them.
 
+Notes and Anki accept the public formula commands from `amssymb` and its `amsfonts`
+dependency, including aliases, corner delimiters, and math alphabets. Notes uses the
+original AMS glyphs for symbols missing from Latin Modern Math.
+
 Lecture blocks cite speech or visual evidence IDs. Questionable phrases or whole inline formulas are listed in
 `uncertain_fragments` with their exact text and supporting evidence IDs. The PDF
 colors only these fragments and adds one short `hh:mm:ss` footnote per affected

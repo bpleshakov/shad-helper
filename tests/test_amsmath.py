@@ -1,12 +1,16 @@
 import re
 import shutil
+import subprocess
 from copy import deepcopy
+from itertools import batched
+from pathlib import Path
 
 import pytest
 
 from shad_helper import rendering
 from shad_helper.anki import _field_html
 from shad_helper.anki_latex import normalize_latex, render_latex_media
+from shad_helper.jobs import read_json
 
 # Public formula commands from core LaTeX's fontmath.ltx and TeX's math atom classes.
 CORE_EXPRESSIONS = [
@@ -42,6 +46,8 @@ LEGACY_EXPRESSIONS = [r"\left\arrowvert x\right\Arrowvert,\quad\left\bracevert x
 EXPRESSIONS = [
     r"\hat\theta\xrightarrow{P}\theta",
     r"x \gets y",
+    r"R_s=\{v\in V\mid s\leadsto v\}",
+    r"A\nVDash B,\quad f\restriction X,\quad \mathfrak{g}\dasharrow\Box",
     r"\hat\theta_n\xrightarrow[n\to\infty]{P}\theta\xleftarrow[m\to\infty]{P}\hat\theta_m",
     r"\genfrac{[}{]}{0pt}{}{n}{k}+\tbinom{n}{k}+\cfrac[l]{1}{1+\cfrac[r]{1}{x}}",
     r"a_1+\dotsb+a_n,\quad a_1,\dotsc,a_n,\quad A_1\dotsm A_n,\quad\int\dotsi\int f,\quad\dotso",
@@ -80,6 +86,22 @@ def notes_for(blocks):
 def display_formula(environment):
     argument, body = DISPLAY_BODIES[environment]
     return rf"\begin{{{environment}}}{argument}{body}\end{{{environment}}}"
+
+
+@pytest.fixture(scope="module")
+def amssymb_formulas():
+    paths = subprocess.check_output(["kpsewhich", "amssymb.sty", "amsfonts.sty"], text=True)
+    source = "\n".join(Path(path).read_text() for path in paths.splitlines())
+    source = re.sub(r"%[^\n]*", "", source)
+    names = set(re.findall(
+        r"\\(?:ams@)?Declare(?:MathSymbol|MathDelimiter|MathAlphabet|SymbolFontAlphabet|RobustCommand)"
+        r"\{\\([A-Za-z]+)\}", source))
+    names.update(re.findall(r"\\global\\let\\([A-Za-z]+)\\[A-Za-z]+", source))
+    names.update(re.findall(r"\\(?:edef|xdef)\\([A-Za-z]+)(?=[#{])", source))
+    assert {"boxdot", "restriction", "ulcorner", "dasharrow", "yen", "Bbb"} <= names
+    with_argument = {"widehat", "widetilde", "mathbb", "mathfrak", "Bbb", "frak", "bold"}
+    symbols = ["\\" + name + ("{A}" if name in with_argument else "") for name in sorted(names)]
+    return [r"\quad ".join(row) for row in batched(symbols, 8)]
 
 
 @pytest.mark.parametrize("expression", EXPRESSIONS + CORE_EXPRESSIONS + LEGACY_EXPRESSIONS)
@@ -126,7 +148,8 @@ def test_alignment_count_after_comment_precedes_source_anchor(tmp_path, environm
 @pytest.mark.parametrize("formula", [
     r"\input{secret}", r"\write18{echo unsafe}", r"\csname input\endcsname{secret}",
     r"\xrightarrowCustom{P}", r"\operatornameCustom{x}", r"\math@cr", r"\x@protect",
-    r"x \getsCustom y",
+    r"x \getsCustom y", r"s\leadstoCustom v",
+    r"\restrictionExtra", r"\nVDash@internal", r"\dabar@", r"\newsymbol",
     r"\mathbinCustom{+}", r"\sqcupCustom", r"\mathbin@unsafe{+}", r"\sqcup@unsafe",
     r"\mathbin{\input{secret}}", r"\mathrel{\csname input\endcsname{secret}}",
     r"\DeclareMathSymbol{\sqcup}{\mathbin}{symbols}{0}",
@@ -139,13 +162,32 @@ def test_new_math_support_does_not_allow_unsafe_custom_or_internal_commands(form
         normalize_latex(f"[$]{formula}[/$]")
 
 
+@pytest.mark.parametrize("change", ["altered", "longer_command", "body", "chapter"])
+def test_ams_setup_is_accepted_only_as_written_in_the_main_preamble(tmp_path, change):
+    main = rendering.write_project(tmp_path, notes_for([("text", "Текст")]))
+    setup = rendering._AMS_SYMBOL_SETUP
+    source = main.read_text()
+    if change == "altered":
+        main.write_text(source.replace("shad_ams_#1", "other_#1"))
+    elif change == "longer_command":
+        main.write_text(source.replace(setup, setup + "Extra"))
+    elif change == "body":
+        body = source.replace(setup, "")
+        main.write_text(body.replace(r"\end{document}", setup + "\n" + r"\end{document}"))
+    else:
+        (main.parent / "chapters/section-001.tex").write_text(setup)
+    with pytest.raises(rendering.RenderError):
+        rendering._validate_project(main.parent, read_json(main.parent / "project.json"))
+
+
 @pytest.mark.skipif(not shutil.which("latexmk") or not shutil.which("lualatex"),
                     reason="requires TeX Live/MacTeX")
-def test_core_and_amsmath_commands_compile_with_real_lualatex(
-    tmp_path, chapter_latex_checker,
+def test_core_and_ams_commands_compile_with_real_lualatex(
+    tmp_path, chapter_latex_checker, amssymb_formulas,
 ):
     blocks = [("text", rf"Сходимость \({EXPRESSIONS[0]}\).")]
-    blocks.extend(("math", expression) for expression in EXPRESSIONS + CORE_EXPRESSIONS)
+    expressions = EXPRESSIONS + CORE_EXPRESSIONS + amssymb_formulas
+    blocks.extend(("math", expression) for expression in expressions)
     blocks.extend(("math", display_formula(environment)) for environment in DISPLAY_BODIES)
     blocks.append(("math", display_formula("alignat").replace("{2}", "% columns\n{2}", 1)))
     notes = notes_for(blocks)
@@ -162,9 +204,9 @@ def test_core_and_amsmath_commands_compile_with_real_lualatex(
 
 @pytest.mark.skipif(not shutil.which("latex") or not shutil.which("dvipng"),
                     reason="requires TeX Live/MacTeX")
-def test_core_math_commands_render_with_real_anki_preamble(tmp_path):
+def test_core_and_ams_symbols_render_with_real_anki_preamble(tmp_path, amssymb_formulas):
     fields = [_field_html(normalize_latex(f"[$$]{expression}[/$$]"))
-              for expression in CORE_EXPRESSIONS + LEGACY_EXPRESSIONS]
+              for expression in CORE_EXPRESSIONS + LEGACY_EXPRESSIONS + amssymb_formulas]
     paths = render_latex_media([{"model": "Basic", "fields": fields}], tmp_path / "media")
     assert len(paths) == len(fields)
     for path in paths:

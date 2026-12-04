@@ -29,7 +29,7 @@ _COMMAND = re.compile(r"\\([A-Za-z@]+|.)", re.DOTALL)
 _INLINE_MATH = re.compile(r"\\\((.*?)\\\)", re.DOTALL)
 _MAX_TEX_BYTES = 2_000_000
 # Public formula commands from core LaTeX's fontmath.ltx (fontdef.dtx), TeX's
-# eight math atom classes, and amsmath with its amstext/amsopn/amsbsy dependencies.
+# eight math atom classes, amsmath (amstext/amsopn/amsbsy), and amssymb (amsfonts).
 # Package internals and declarations are not formula content; keep those out.
 _MATH_COMMANDS = set(
     "alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa "
@@ -53,7 +53,7 @@ _MATH_COMMANDS = set(
     "triangleleft triangleright bigtriangleup bigtriangledown varbigtriangleup varbigtriangledown "
     "le leq ge geq neq ne approx sim simeq equiv cong propto ll gg doteq asymp "
     "prec succ preceq succeq dashv vdash models smile frown bowtie "
-    "to gets mapsto rightarrow leftarrow leftrightarrow Rightarrow Leftarrow "
+    "to gets mapsto leadsto rightarrow leftarrow leftrightarrow Rightarrow Leftarrow "
     "Leftrightarrow longrightarrow longleftarrow longleftrightarrow longmapsto "
     "Longrightarrow Longleftarrow Longleftrightarrow hookrightarrow hookleftarrow "
     "xrightarrow xleftarrow relbar Relbar joinrel lhook rhook mapstochar "
@@ -77,7 +77,37 @@ _MATH_COMMANDS = set(
     "thinspace medspace thickspace negthinspace negmedspace negthickspace mspace smash nobreakdash "
     "nonumber notag tag thetag underbracket overbracket boxed displaystyle textstyle "
     "intertext shoveleft shoveright raisetag displaybreak allowdisplaybreaks "
-    "scriptstyle scriptscriptstyle mathrm mathnormal cases begin end".split()
+    "scriptstyle scriptscriptstyle mathrm mathnormal cases begin end "
+    # Remaining public symbols and aliases from amssymb.sty, in declaration order.
+    "boxdot boxplus boxtimes blacksquare centerdot lozenge blacklozenge circlearrowright "
+    "circlearrowleft leftrightharpoons boxminus Vdash Vvdash vDash twoheadrightarrow "
+    "twoheadleftarrow leftleftarrows rightrightarrows upuparrows downdownarrows upharpoonright "
+    "downharpoonright upharpoonleft downharpoonleft rightarrowtail leftarrowtail "
+    "leftrightarrows rightleftarrows Lsh Rsh rightsquigarrow leftrightsquigarrow looparrowleft "
+    "looparrowright circeq succsim gtrsim gtrapprox multimap therefore because doteqdot "
+    "triangleq precsim lesssim lessapprox eqslantless eqslantgtr curlyeqprec curlyeqsucc "
+    "preccurlyeq leqq leqslant lessgtr backprime risingdotseq fallingdotseq succcurlyeq geqq "
+    "geqslant gtrless vartriangleright vartriangleleft trianglerighteq trianglelefteq bigstar "
+    "between blacktriangledown blacktriangleright blacktriangleleft vartriangle blacktriangle "
+    "triangledown eqcirc lesseqgtr gtreqless lesseqqgtr gtreqqless Rrightarrow Lleftarrow "
+    "veebar barwedge doublebarwedge measuredangle sphericalangle varpropto smallsmile "
+    "smallfrown Subset Supset Cup Cap curlywedge curlyvee leftthreetimes rightthreetimes "
+    "subseteqq supseteqq bumpeq Bumpeq lll ggg circledS pitchfork dotplus backsim backsimeq "
+    "complement intercal circledcirc circledast circleddash lvertneqq gvertneqq nleq ngeq "
+    "nless ngtr nprec nsucc lneqq gneqq nleqslant ngeqslant lneq gneq npreceq nsucceq precnsim "
+    "succnsim lnsim gnsim nleqq ngeqq precneqq succneqq precnapprox succnapprox lnapprox "
+    "gnapprox nsim ncong diagup diagdown varsubsetneq varsupsetneq nsubseteqq nsupseteqq "
+    "subsetneqq supsetneqq varsubsetneqq varsupsetneqq nsubseteq nsupseteq nparallel nmid "
+    "nshortmid nshortparallel nvdash nVdash nvDash nVDash ntrianglerighteq ntrianglelefteq "
+    "ntriangleleft ntriangleright nleftarrow nrightarrow nLeftarrow nRightarrow "
+    "nLeftrightarrow nleftrightarrow divideontimes Finv Game eth eqsim beth gimel daleth "
+    "lessdot gtrdot ltimes rtimes shortmid shortparallel smallsetminus thicksim thickapprox "
+    "approxeq succapprox precapprox curvearrowleft curvearrowright digamma varkappa Bbbk "
+    "hslash backepsilon restriction Doteq doublecup doublecap llless gggtr "
+    # Additional formula commands exported by the required amsfonts.sty.
+    "Bbb bold Box circledR dasharrow dashleftarrow dashrightarrow Diamond frak Join lhd "
+    "llcorner lrcorner maltese mathfrak mho rhd sqsubset sqsupset ulcorner unlhd unrhd "
+    "urcorner yen".split()
 )
 _DRAW_COMMANDS = set(
     "draw node path coordinate fill filldraw clip shade shadedraw foreach "
@@ -220,6 +250,10 @@ def _validate_commands(source: str, *, diagram: bool = False, project: bool = Fa
     commands = _COMMAND.findall(source)
     if len(commands) > 40_000:
         raise RenderError("Too many TeX commands")
+    if project and (document := re.search(r"\\begin\s*\{document\}", source)):
+        # Only the literal renderer-supplied AMS setup may use these preamble operations.
+        preamble = source[:document.start()].replace("\n" + _AMS_SYMBOL_SETUP + "\n", "\n", 1)
+        commands = _COMMAND.findall(preamble + source[document.start():])
     unknown = sorted(set(commands) - allowed)
     if unknown:
         raise RenderError(f"Unsupported or unsafe TeX commands: {', '.join(unknown)}")
@@ -333,6 +367,19 @@ def _evidence_fingerprint(job: Path) -> str | None:
     return fingerprint(read_json(path)) if path.exists() else None
 
 
+# Keep the original AMS glyphs where Latin Modern Math has no corresponding character.
+_AMS_SYMBOL_SETUP = r"""\usepackage{amsmath,amssymb}
+\ExplSyntaxOn
+\clist_map_inline:nn
+  {Finv,Game,Join,backepsilon,bigstar,blacktriangle,blacktriangledown,diagdown,diagup,
+   digamma,doublebarwedge,pitchfork,precapprox,precnapprox,precneqq,subseteqq,subsetneqq,
+   succapprox,succnapprox,succneqq,supseteqq,supsetneqq,triangledown,vartriangle}
+  {
+    \cs_new_eq:cc { shad_ams_#1 } { #1 }
+    \AddToHook{begindocument/end}{ \cs_set_eq:cc { #1 } { shad_ams_#1 } }
+  }
+\ExplSyntaxOff"""
+
 _PREAMBLE = r"""\documentclass[a4paper,11pt]{article}
 \usepackage[margin=23mm]{geometry}
 \usepackage{fontspec}
@@ -341,7 +388,7 @@ _PREAMBLE = r"""\documentclass[a4paper,11pt]{article}
 \usepackage{polyglossia}
 \setdefaultlanguage{russian}
 \setotherlanguage{english}
-\usepackage{amsmath}
+""" + _AMS_SYMBOL_SETUP + r"""
 \usepackage{amsthm}
 \newtheorem{theorem}{Теорема}[section]
 \theoremstyle{definition}

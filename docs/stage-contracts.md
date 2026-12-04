@@ -1767,7 +1767,8 @@ This is the LuaLaTeX entry point. It contains:
 7. Document end.
 
 The generated class is `article`, A4, 11 pt, with 23 mm margins. Text fonts are
-`CMU Serif` and `CMU Typewriter Text`; mathematics uses `Latin Modern Math`.
+`CMU Serif` and `CMU Typewriter Text`. Mathematics uses `Latin Modern Math` and the
+original AMS symbol fonts for `amssymb` glyphs missing from that font.
 The main language is Russian, with English also configured.
 The `amsthm` package supplies theorem, definition, and proof environments.
 Definitions and theorems share a counter reset within each section.
