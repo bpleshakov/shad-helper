@@ -759,6 +759,10 @@ Anki LaTeX: `[$]…[/$]` inline and `[$$]…[/$$]` for display equations. The ed
 LaTeX remains in the fields. Export requires `latex` and `dvipng` (TeX Live/MacTeX);
 the included images display after import without compiling them again.
 
+In every card field, the generator writes quotients and scalar reciprocals with
+`\frac`, for example `\frac{a+b}{c+d}` and `\frac{1}{x^{2}}`. It preserves
+notation such as `f^{-1}` for an inverse function and `A^{-1}` for an inverse matrix.
+
 Field export encodes each source newline as a single `<br>`. Anki converts it
 back to one newline for LaTeX, preserving multiline formulas without introducing
 blank paragraphs in math. This also applies when repackaging a cached response.
