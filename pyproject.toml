@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 local = [
-    "mlx-vlm>=0.7.6",
+    "mlx-vlm>=0.8.3",
     "mlx-whisper>=0.4.3",
     "numpy>=2.4",
     "opencv-python>=4.13,<5",

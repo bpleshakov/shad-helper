@@ -1,7 +1,7 @@
 # Local lecture vision pilot
 
-The tested Qwen models are now connected to `extract` and note generation through
-`--vision-model 35b|9b|4b|off`; see the [usage guide](../README.md). Existing audio
+The experiments below used Qwen3.5. For the checkpoints that `extract` and
+`run` select today, see the [usage guide](../README.md). Existing audio
 jobs remain schema v3; video evidence uses schema v4. The pilot results below
 remain relevant: models have unresolved content errors.
 The [OCR-first and 35B follow-up](vision-specialist-pilot.md) reports newer results
@@ -151,7 +151,7 @@ JSON validity or self-reported unreadability cannot solve that problem.
 
 ## Native video-input pilot (2026-11-15)
 
-`scripts/video_mode_pilot.py` runs the pinned Qwen3.5-35B-A3B checkpoint through
+`scripts/video_mode_pilot.py` ran the pinned Qwen3.5-35B-A3B checkpoint through
 MLX-VLM's native video input, including video tokens and frame timestamps. It also
 runs independent image requests on SHA256-identical sampled frames. Each mode
 loads the model in a separate process and records inputs, prompts, responses,
@@ -187,7 +187,8 @@ integrated mode below, which uses a different prompt and temporal input layout.
 No full-lecture quality or notes run was made in this pilot.
 
 Artifacts and the detailed comparison are in `.cache/video-mode-pilot/`.
-To try another short, unrotated clip, choose a fresh output directory:
+These commands test the current `35b` preset on a short, unrotated clip in a
+fresh output directory.
 
 ```sh
 HF_HOME=.cache/huggingface .venv/bin/python -m scripts.video_mode_pilot clip.mkv --mode video --out .cache/video-mode-pilot/new-video

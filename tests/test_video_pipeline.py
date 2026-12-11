@@ -110,7 +110,7 @@ def run(pipeline, **kwargs):
 @pytest.mark.parametrize("alias,model,revision", [
     ("4b", "mlx-community/Qwen3.5-4B-4bit", "0e7ffd5c629ef7719d4cbc04069232580bfa9d9c"),
     ("9b", "mlx-community/Qwen3.5-9B-4bit", "8b2b98c00a6b4d291155e4890773ca8f769aee53"),
-    ("35b", "mlx-community/Qwen3.5-35B-A3B-4bit", "1e20fd8d42056f870933bf98ca6211024744f7ec"),
+    ("35b", "unsloth/Qwen4-35B-A3B-MLX-4bit", "ee9d210744422f9c29214c69ad16ac2f13e0b115"),
 ])
 def test_presets_load_pinned_models_sequentially_and_keep_source_timeline(
         pipeline, alias, model, revision):

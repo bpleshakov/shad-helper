@@ -12,7 +12,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-ALLOWED_MODELS = ("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra")
+ALLOWED_MODELS = ("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
 ALLOWED_REASONING_EFFORTS = ("low", "medium", "high")
 MODEL_CATALOG = [{"slug": model, "visibility": "list"} for model in ALLOWED_MODELS] + [
     {"slug": "hidden", "visibility": "hide"},

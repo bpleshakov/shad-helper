@@ -1,4 +1,4 @@
-"""Compare native Qwen3.5 video input with independent calls on identical sampled frames."""
+"""Compare native video input with independent calls on identical sampled frames."""
 
 import argparse
 import json

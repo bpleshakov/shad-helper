@@ -137,7 +137,7 @@ Start with a representative ten-minute interval:
 UV_CACHE_DIR=.cache/uv uv run shad-helper extract lecture.m4a --start 1800 --duration 600 --out jobs/audio-pilot
 ```
 
-For a full recording, omit the interval options. Video defaults to Qwen 35B:
+For a full recording, omit the interval options. Video defaults to Qwen4-35B-A3B.
 
 ```sh
 UV_CACHE_DIR=.cache/uv uv run shad-helper extract lecture.mp4 --out jobs/video-lecture
@@ -152,8 +152,8 @@ Audio-only files and album-cover images do not load a vision model.
 
 `--vision-mode frames|video` works with both `extract` and `run`. The default,
 `frames`, processes selected frames independently. `video` sends up to four
-selected frames spanning at most 20 seconds together through Qwen3.5's native
-video input, with source timestamps. It uses the same frame selector and spatial
+selected frames spanning at most 20 seconds through the model's native video input
+with their source timestamps. It uses the same frame selector and spatial
 resolution budget; it does not send every frame of the recording. Transcription
 still runs separately. Original frame IDs and illustration crops are preserved,
 so the remaining notes → PDF → Anki stages run normally.
@@ -163,17 +163,18 @@ quality or speed. See the [video pilot and integration notes](docs/vision-pilot.
 Repeat `--vision-mode video` on subsequent runs; omitting it selects `frames`.
 With `--vision-model off` or audio-only input, the mode has no effect.
 
-| Preset | Local model (4-bit) | Peak MLX memory in the 16-frame pilot |
+| Preset | Local model (4-bit) | Peak MLX allocation on a 48 GB M5 Pro |
 | --- | --- | ---: |
-| `35b` (default) | `mlx-community/Qwen3.5-35B-A3B-4bit` | 22.4 GB |
-| `9b` | `mlx-community/Qwen3.5-9B-4bit` | 7.7 GB |
-| `4b` | `mlx-community/Qwen3.5-4B-4bit` | 4.9 GB |
+| `35b` (default) | `unsloth/Qwen4-35B-A3B-MLX-4bit` | 37.2 GB for one frame, 37.3 GB for a three-frame native-video batch |
+| `9b` | `mlx-community/Qwen3.5-9B-4bit` | 7.7 GB in the 16-frame pilot |
+| `4b` | `mlx-community/Qwen3.5-4B-4bit` | 4.9 GB in the 16-frame pilot |
 
-Presets pin the tested model revisions in `shad_helper/vision_config.py`.
-35B matched 4B's speed and was faster than 9B on this small pilot; model size
-alone does not predict runtime. The under-one-hour target for a one-hour video
-has not been established. Frames are selected from content changes, settled
-states, pre-erasure states and scrolling, then processed at native resolution
+Presets pin checkpoint revisions in `shad_helper/vision_config.py`. The
+[16-frame pilot](docs/vision-specialist-pilot.md) measured Qwen3.5-35B-A3B at
+22.4 GB. The Qwen4 checkpoint downloads about 35.5 GB on first use. The
+under-one-hour target for a one-hour video has yet to be verified. Frames are
+selected from content changes, settled states, pre-erasure states and scrolling,
+then processed at native resolution
 up to the vision processor's 2.2-megapixel budget. Rotated streams must first be
 normalized. The recording still needs an audio stream.
 
@@ -371,7 +372,7 @@ keep localhost direct for the OAuth callback. This app's protected credentials
 live in `.shad-helper/auth`. Change the location with `--state-dir PATH` before
 the command name.
 
-Automatic synthesis checks availability of `gpt-6-astra` for the selected credentials
+Automatic synthesis checks availability of `gpt-6.3-astra` for the selected credentials
 and uses the existing reasoning configuration through the OpenAI Responses API.
 Failed chapter requests, invalid replies, and failures of the chapter's LaTeX check
 share three retries after the initial attempt, waiting 5, 10, and 20 seconds. Each
@@ -732,7 +733,7 @@ generation starts.
 
 The default input is `JOB/notes/chronological/<name>.pdf`. Older jobs with a
 chronological PDF directly under `JOB/notes/` also work. The command sends the complete PDF to
-`gpt-6-astra` using the API key or ChatGPT login described above and the explicit
+`gpt-6.3-astra` using the API key or ChatGPT login described above and the explicit
 OpenAI proxy. It includes text and page images. For generated lecture PDFs it also
 sends a catalog of the saved note blocks and their PDF page ranges to identify
 sources. Figures reference their original figure block IDs. Generated illustrations

@@ -410,8 +410,9 @@ For an input with a real video stream and vision enabled, the marker is:
 ~~~
 
 `extract --vision-model` accepts `35b`, `9b`, `4b`, or `off`, defaulting to `35b`.
-Enabled aliases select pinned Qwen3.5 4-bit MLX checkpoints; `35b` selects
-Qwen3.5-35B-A3B. Attached cover art is not a real video stream. An audio-only
+The `35b` preset selects the 4-bit MLX checkpoint for Qwen4-35B-A3B.
+The `9b` and `4b` presets select the corresponding 4-bit Qwen3.5 models.
+Attached cover art is not a real video stream. An audio-only
 recording remains version 3 even when an enabled vision model is selected.
 
 Each marker must have exactly its displayed keys; the version 4 model alias
@@ -1180,8 +1181,8 @@ The instructions are identical to the manual `prompt.txt`. They contain no
 lecture data or embedded response schema. The output schema is supplied through
 the client's response-format field rather than duplicated in the user input.
 
-The current client default is model `gpt-6-astra` with reasoning effort
-`max`. Its response format is named `lecture_notes`. For the API's strict
+The current client default is model `gpt-6.3-astra` with reasoning effort
+`medium`. Its response format is named `lecture_notes`. For the API's strict
 JSON Schema format, the client recursively removes schema defaults, requires
 every declared object property, and sets `additionalProperties: false`.
 Application-level provenance and review validators still run afterward.

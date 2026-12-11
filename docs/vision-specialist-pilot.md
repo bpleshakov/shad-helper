@@ -1,8 +1,8 @@
 # OCR-first and larger-model experiments
 
 These local experiments ran on the Apple M5 Pro with 48 GB unified memory.
-The Qwen models are now available in the main pipeline through configurable
-presets; see [usage](../README.md). The OCR-first cascade remains an experiment.
+The Qwen results below use Qwen3.5. See the [usage guide](../README.md) for the
+current presets. The OCR-first cascade remains an experiment.
 The results below test two alternatives to the original vision
 pilot: raw OCR followed by notebook theory filtering, and a larger vision model
 for handwriting and diagrams. See [the original pilot](vision-pilot.md) for the
