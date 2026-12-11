@@ -95,7 +95,6 @@ def _client_module():
         RESOURCE="https://api.openai.com/v1", access_token=token_provider,
         resolve_openai_proxy=resolve_proxy, openai_http_client=Client,
         http_error=lambda _, **kwargs: module.PlanAccessError("offline HTTP error"),
-        load_api_key=lambda: None,
         track_request=lambda **kwargs: nullcontext(None),
         notes_connection=lambda _: nullcontext(), check_cancelled=lambda: None,
         httpx=SimpleNamespace(Client=Client, Timeout=lambda *args, **kwargs: None, HTTPError=OSError))
@@ -206,7 +205,7 @@ class ClientStdlibTests(unittest.TestCase):
     def test_stream_requires_successful_terminal_event(self):
         module, _ = _client_module()
         events = [{"type": "response.output_text.delta", "delta": "discarded"}, _completed('{"title":"Лекция"}')]
-        self.assertEqual(module._stream_text(_Response(events)), '{"title":"Лекция"}')
+        self.assertEqual(module._stream_output(_Response(events)), '{"title":"Лекция"}')
         failures = [
             ([{"type": "response.output_text.delta", "delta": "{}"}], "without response.completed"),
             ([{"type": "response.incomplete"}], "incomplete"),
@@ -217,10 +216,10 @@ class ClientStdlibTests(unittest.TestCase):
         ]
         for events, message in failures:
             with self.subTest(message=message), self.assertRaisesRegex(module.ResponseError, message):
-                module._stream_text(_Response(events))
+                module._stream_output(_Response(events))
         for raw, message in [("data: [DONE]\n\n", "without response.completed"), ("data: malformed\n\n", "malformed")]:
             with self.subTest(raw=raw), self.assertRaisesRegex(module.ResponseError, message):
-                module._stream_text(_Response(raw=raw))
+                module._stream_output(_Response(raw=raw))
 
     def test_stream_plan_errors_preserve_code_and_request_id(self):
         module, _ = _client_module()
@@ -228,7 +227,7 @@ class ClientStdlibTests(unittest.TestCase):
         events = [{"type": "response.output_text.delta", "delta": "{}"},
             {"type": "response.failed", "response": {"error": {"code": code}}}]
         with self.assertRaises(module.PlanAccessError) as caught:
-            module._stream_text(_Response(events))
+            module._stream_output(_Response(events))
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(caught.exception.request_id, "offline-request")
 

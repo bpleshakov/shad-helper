@@ -1,4 +1,4 @@
-"""API-key priority and credit-exhaustion fallback, using mocked HTTP only."""
+"""Command-selected credentials for model catalogs and generation, using mocked HTTP."""
 
 import json
 from unittest.mock import Mock
@@ -71,86 +71,72 @@ def test_invalid_key_file_has_safe_error(tmp_path, value):
     assert "private-key" not in str(caught.value)
 
 
-@pytest.mark.parametrize("source", ["environment", "file", "argument"])
-def test_api_key_priority_without_login(tmp_path, monkeypatch, source):
-    options = {}
+@pytest.mark.parametrize("source", ["environment", "file"])
+@pytest.mark.parametrize("use_api_key", [False, True])
+def test_notes_uses_only_the_selected_credential(tmp_path, monkeypatch, capsys, source, use_api_key):
+    from shad_helper import notes, rendering
+
     if source == "environment":
         monkeypatch.setenv("OPENAI_API_KEY", "api-key")
-    elif source == "file":
+    else:
         (tmp_path / "config").mkdir()
         (tmp_path / "config/openai.env").write_text('OPENAI_API_KEY="api-key"\n')
-    else:
-        options["api_key"] = "api-key"
-    token = Mock(side_effect=AssertionError("Login must stay unused"))
+    token = Mock(return_value="plan-token")
     requests, records = [], []
+    expected = "Bearer api-key" if use_api_key else "Bearer plan-token"
 
     def handle(request):
         requests.append(request)
-        assert request.headers["Authorization"] == "Bearer api-key"
+        assert request.headers["Authorization"] == expected
         if request.method == "GET":
             return catalog(request)
         return httpx.Response(200, text=stream(completed()))
 
-    client = PlanClient(tmp_path / "auth", transport=httpx.MockTransport(handle),
-                        token_provider=token, request_recorder=lambda *args: records.append(args),
-                        **options)
-    assert client.complete("Instructions", "Lecture") == {"source": "complete"}
-    assert [request.method for request in requests] == ["GET", "POST"]
-    assert records == [(request.method, str(request.url), request.content or None)
-                       for request in requests]
-    assert "api-key" not in repr(records)
-    token.assert_not_called()
-    assert not (tmp_path / "auth").exists()
+    def generate(job, state, *, api_key, **kwargs):
+        client = PlanClient(state, api_key=api_key, transport=httpx.MockTransport(handle),
+                            token_provider=token, request_recorder=lambda *args: records.append(args))
+        assert client.complete("Instructions", "Lecture") == {"source": "complete"}
+        return job / "notes/chronological/main.tex"
+
+    monkeypatch.setattr(notes, "generate_notes", generate)
+    monkeypatch.setattr(rendering, "render", Mock(return_value=tmp_path / "main.pdf"))
+    flags = ["--api-key"] if use_api_key else []
+    assert main(["notes", str(tmp_path), *flags]) == 0
+    assert [r.method for r in requests] == ["GET", "POST"]
+    assert records == [(r.method, str(r.url), r.content or None) for r in requests]
+    assert token.call_count == (0 if use_api_key else 2)
+    captured = capsys.readouterr()
+    for secret in ("api-key", "plan-token"):
+        assert secret not in repr(records) + captured.out + captured.err
 
 
 @pytest.mark.parametrize("code", ["credit_balance_exhausted", "insufficient_quota"])
 @pytest.mark.parametrize("failure", ["http", "stream_failed", "stream_error", "catalog"])
-def test_exhaustion_retries_same_payload_and_stays_on_login(tmp_path, code, failure, capsys):
-    requests, records = [], []
-    token = Mock(return_value="plan-token")
-    pdf = tmp_path / "lecture.pdf"
-    pdf.write_bytes(b"%PDF-1.7\noriginal")
+def test_exhaustion_preserves_selected_key(tmp_path, code, failure):
+    requests = []
+    token = Mock(side_effect=AssertionError("Unexpected subscription request"))
 
     def handle(request):
         requests.append(request)
-        if request.headers["Authorization"] == "Bearer api-key":
-            if request.method == "GET" and failure != "catalog":
-                return catalog(request)
-            error = {"code": code, "message": "private billing information"}
-            if failure in {"http", "catalog"}:
-                return httpx.Response(429, json={"error": error})
-            # Retrying must reuse the original bytes, even if a file changes.
-            pdf.write_bytes(b"changed during the failed request")
-            event = ({"type": "response.failed", "response": {"error": error}}
-                     if failure == "stream_failed" else {"type": "error", **error})
-            return httpx.Response(200, text=stream(
-                {"type": "response.output_text.delta", "delta": '{"partial":true}'}, event))
-        assert request.headers["Authorization"] == "Bearer plan-token"
-        if request.method == "GET":
+        assert request.headers["Authorization"] == "Bearer api-key"
+        if request.method == "GET" and failure != "catalog":
             return catalog(request)
-        return httpx.Response(200, text=stream(completed()))
+        error = {"code": code, "message": "private billing information"}
+        if failure in {"http", "catalog"}:
+            return httpx.Response(429, json={"error": error})
+        event = ({"type": "response.failed", "response": {"error": error}}
+                 if failure == "stream_failed" else {"type": "error", **error})
+        return httpx.Response(200, text=stream(
+            {"type": "response.output_text.delta", "delta": '{"partial":true}'}, event))
 
-    client = PlanClient(tmp_path / "auth", api_key="api-key",
-                        transport=httpx.MockTransport(handle), token_provider=token,
-                        request_recorder=lambda *args: records.append(args))
-    assert client.complete("Instructions", "Lecture", pdf=pdf) == {"source": "complete"}
-    assert client.complete("Next", "Chapter") == {"source": "complete"}
-    expected = [("GET", "api-key")]
-    if failure != "catalog":
-        expected.append(("POST", "api-key"))
-    expected += [("GET", "plan-token"), ("POST", "plan-token"), ("POST", "plan-token")]
-    assert [(r.method, r.headers["Authorization"].removeprefix("Bearer "))
-            for r in requests] == expected
-    if failure != "catalog":
-        posts = [r.content for r in requests if r.method == "POST"]
-        assert posts[0] == posts[1]
-    assert records == [(r.method, str(r.url), r.content or None) for r in requests]
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert "ChatGPT" in output.err
-    assert "api-key" not in repr(records) + output.err
-    assert "plan-token" not in repr(records) + output.err
-    assert "private billing information" not in output.err
+    client = PlanClient(tmp_path, api_key="api-key", transport=httpx.MockTransport(handle),
+                        token_provider=token)
+    with pytest.raises(PlanAccessError) as caught:
+        client.complete("Instructions", "Lecture")
+    assert caught.value.code == code
+    assert "private billing information" not in str(caught.value)
+    assert [r.method for r in requests] == (["GET"] if failure == "catalog" else ["GET", "POST"])
+    token.assert_not_called()
 
 
 @pytest.mark.parametrize("status,code", [
@@ -187,52 +173,27 @@ def test_other_errors_do_not_switch_credentials(tmp_path, status, code, failure)
     token.assert_not_called()
 
 
-def test_fallback_requires_saved_login_and_never_opens_browser(tmp_path, monkeypatch):
+def test_missing_login_does_not_use_configured_key_or_open_browser(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "api-key")
     browser = Mock(side_effect=AssertionError("Unexpected browser login"))
     monkeypatch.setattr(auth.webbrowser, "open", browser)
-
-    def handle(request):
-        if request.method == "GET":
-            return catalog(request)
-        return httpx.Response(429, json={"error": {"code": "credit_balance_exhausted"}})
-
-    client = PlanClient(tmp_path, api_key="api-key", transport=httpx.MockTransport(handle))
+    request = Mock(side_effect=AssertionError("Unexpected external request"))
+    client = PlanClient(tmp_path, transport=httpx.MockTransport(request))
     with pytest.raises(PlanAccessError, match="shad-helper login"):
         client.complete("Instructions", "Lecture")
+    request.assert_not_called()
     browser.assert_not_called()
 
 
-def test_login_catalog_is_rechecked_after_exhaustion(tmp_path):
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        if request.method == "GET":
-            return catalog(request, plan_model="different-model")
-        return httpx.Response(429, json={"error": {"code": "credit_balance_exhausted"}})
-
-    client = PlanClient(tmp_path, api_key="api-key", token_provider=lambda: "plan-token",
-                        transport=httpx.MockTransport(handle))
+def test_existing_catalog_keyword_cannot_switch_credentials(tmp_path):
+    token = Mock(side_effect=AssertionError("Unexpected subscription request"))
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        429, json={"error": {"code": "insufficient_quota"}}))
+    client = PlanClient(tmp_path, api_key="api-key", transport=transport, token_provider=token)
     with pytest.raises(PlanAccessError) as caught:
-        client.complete("Instructions", "Lecture")
-    assert caught.value.code == "model_unavailable"
-    assert [r.method for r in requests] == ["GET", "POST", "GET"]
-
-
-def test_login_failure_is_propagated_without_another_fallback(tmp_path):
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        if request.method == "GET":
-            return catalog(request)
-        return httpx.Response(429, json={"error": {"code": "credit_balance_exhausted"}})
-
-    client = PlanClient(tmp_path, api_key="api-key", token_provider=lambda: "plan-token",
-                        transport=httpx.MockTransport(handle))
-    with pytest.raises(PlanAccessError, match="ChatGPT plan"):
-        client.complete("Instructions", "Lecture")
-    assert [r.method for r in requests] == ["GET", "POST", "GET", "POST"]
+        client.models(allow_fallback=True)
+    assert caught.value.code == "insufficient_quota"
+    token.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["network", "incomplete", "invalid_json", "unavailable"])
@@ -257,15 +218,15 @@ def test_non_billing_failures_do_not_use_login(tmp_path, mode):
     token.assert_not_called()
 
 
-@pytest.mark.parametrize(("failed_source", "code"), [
-    (None, None),
+@pytest.mark.parametrize(("selected", "code"), [
+    ("api_key", None),
+    ("chatgpt_login", None),
     ("api_key", "credit_balance_exhausted"),
     ("api_key", "insufficient_quota"),
     ("api_key", "invalid_api_key"),
     ("chatgpt_login", "authentication_error"),
 ])
-def test_doctor_keeps_auth_catalogs_and_failures_separate(
-        tmp_path, monkeypatch, capsys, failed_source, code):
+def test_doctor_requests_only_the_selected_catalog(tmp_path, monkeypatch, capsys, selected, code):
     from shad_helper import cli, openai_client
 
     monkeypatch.setenv("OPENAI_API_KEY", "api-key")
@@ -286,7 +247,8 @@ def test_doctor_keeps_auth_catalogs_and_failures_separate(
         authorization = request.headers["Authorization"]
         requests.append(authorization)
         source = "api_key" if authorization == "Bearer api-key" else "chatgpt_login"
-        if source == failed_source:
+        assert source == selected
+        if code:
             return httpx.Response(429, json={"error": {"code": code, "message": "private detail"}})
         if source == "api_key":
             return httpx.Response(200, json={"data": [{"id": DEFAULT_MODEL}, {"id": "api-only"}]})
@@ -296,20 +258,22 @@ def test_doctor_keeps_auth_catalogs_and_failures_separate(
 
     monkeypatch.setattr(openai_client, "openai_http_client",
                         lambda **kwargs: httpx.Client(transport=httpx.MockTransport(handle)))
-    assert main(["--state-dir", str(state_dir), "doctor"]) == 0
+    flags = ["--api-key"] if selected == "api_key" else []
+    assert main(["--state-dir", str(state_dir), "doctor", *flags]) == 0
     captured = capsys.readouterr()
     report = json.loads(captured.out)["openai"]
     assert set(report) == {"api_key", "chatgpt_login"}
-    for source, available in {"api_key": [DEFAULT_MODEL, "api-only"],
-                              "chatgpt_login": ["login-only"]}.items():
-        result = report[source]
-        failed = source == failed_source
-        assert result["status"] == ("error" if failed else "available")
-        assert result["models"] == ([] if failed else available)
-        assert result["default_model"] == DEFAULT_MODEL
-        assert result["default_model_available"] is (None if failed else DEFAULT_MODEL in available)
-    assert requests == ["Bearer api-key", "Bearer plan-token"]
-    token.assert_called_once_with(state_dir, proxy="http://offline-proxy:8080", transport=None)
+    other = "chatgpt_login" if selected == "api_key" else "api_key"
+    assert report[other]["status"] == "not_checked"
+    assert report[other]["models"] == []
+    result = report[selected]
+    available = [DEFAULT_MODEL, "api-only"] if selected == "api_key" else ["login-only"]
+    assert result["status"] == ("error" if code else "available")
+    assert result["models"] == ([] if code else available)
+    assert result["default_model"] == DEFAULT_MODEL
+    assert result["default_model_available"] is (None if code else DEFAULT_MODEL in available)
+    assert requests == ["Bearer api-key" if selected == "api_key" else "Bearer plan-token"]
+    assert token.call_count == int(selected == "chatgpt_login")
     browser.assert_not_called()
     for secret in ("api-key", "plan-token", "private detail", "switching"):
         assert secret not in captured.out + captured.err

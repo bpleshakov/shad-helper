@@ -32,23 +32,22 @@ before the vision worker loads, so their model memory is not held together.
 Once tools and weights are installed, extraction works
 offline; use `HF_HUB_OFFLINE=1` to disable Hugging Face network access.
 
-With a configured OpenAI proxy, `doctor` checks models independently for the API key
-and saved ChatGPT login. Its JSON contains `openai.api_key` and `openai.chatgpt_login`,
-each with `status`, `models`, `default_model`, and `default_model_available`.
-The API key comes from `OPENAI_API_KEY` or `config/openai.env`; the login check always
-uses app-owned credentials. Missing setup is reported as `not_checked`; an error in
-one check does not prevent the other. Catalog checks never fall back from the API key
-to login, start login, or generate notes. Local checks determine the command's exit status.
+With a configured OpenAI proxy, `doctor` lists models for the saved ChatGPT login.
+Run `doctor --api-key` to check the API key. The JSON contains `openai.api_key` and
+`openai.chatgpt_login`, each with `status`, `models`, `default_model`, and
+`default_model_available`. The unselected account and accounts with missing setup
+show `not_checked`. Local dependency checks determine the command's exit status.
 
 ## Run the complete pipeline
 
-For hand-drawn illustrations, install the Codex CLI on `PATH` and sign in to
-ChatGPT with `codex login`. You can check that login with `codex login status`.
+For hand-drawn illustrations with the subscription login, install the Codex CLI on
+`PATH` and sign in with `codex login`. With `--api-key`, drawings use the OpenAI API directly.
 
 After installing dependencies, configuring an API key or signing in, and setting the OpenAI proxy, run:
 
 ```sh
 UV_CACHE_DIR=.cache/uv uv run shad-helper run lecture.mp4 --out jobs
+UV_CACHE_DIR=.cache/uv uv run shad-helper run lecture.mp4 --out jobs --api-key
 UV_CACHE_DIR=.cache/uv uv run shad-helper run lecture.mp4 --out jobs-video --vision-mode video
 UV_CACHE_DIR=.cache/uv uv run shad-helper run 'Lecture 1.mp4' 'Lecture 2.mkv' --out jobs --vision-model 9b
 ```
@@ -288,8 +287,10 @@ UV_CACHE_DIR=.cache/uv uv run shad-helper doctor --smoke short-lecture.wav
 
 ## Generate notes with an API key or your ChatGPT plan
 
-Set `OPENAI_API_KEY` in the process environment or in `config/openai.env`, relative
-to the working directory:
+By default, OpenAI calls use your ChatGPT subscription. Sign in once with
+`shad-helper login`. To use API billing for a command, pass `--api-key` before or
+after `doctor`, `login`, `notes`, `anki`, or `run`. It is a flag with no value.
+Set the key in the process environment or in `config/openai.env` under the working directory.
 
 ```dotenv
 OPENAI_API_KEY=your-api-key
@@ -299,22 +300,14 @@ The process environment takes precedence. The file supports plain or quoted valu
 comments, and an optional `export` prefix; it is read without executing shell code.
 The key file is ignored by Git. The key is never written to request archives or logs.
 
-Notes, Anki, and visual verification prefer the API key. When OpenAI reports
-`credit_balance_exhausted` or the legacy `insufficient_quota` error, the client
-retries the same request with the app's saved ChatGPT login and keeps using login for that client's remaining
-requests. A new client tries the API key again, allowing topped-up credits to be used.
-There is no dollar-balance check or $5 threshold. Other errors, including ordinary
-rate limits, invalid keys, and network failures, do not switch authentication.
-See the [OpenAI error-code reference](https://developers.openai.com/api/docs/guides/error-codes).
+`shad-helper login --api-key` validates the configured key against its model catalog.
+Each invocation uses the selected account for all its OpenAI calls, including
+retries, visual verification, and every project in a batch. A missing, rejected,
+or exhausted key produces a diagnostic for that credential.
 
-Run `shad-helper login` once to prepare the fallback. If no key is configured,
-requests use login as before. Fallback never opens a browser automatically; without
-saved login credentials it asks you to run `login`. Set an explicitly empty
-`OPENAI_API_KEY` to use login even when the file contains a key.
-
-Drawing generation uses the Codex CLI's own ChatGPT login. The pipeline starts
-a read-only `codex exec` session for each uncached drawing and passes the
-`--openai-proxy` or `SHAD_HELPER_OPENAI_PROXY` setting to the subprocess.
+Subscription drawings use the Codex CLI's own ChatGPT login in a read-only
+`codex exec` session. API-key drawings use the Responses API image-generation tool.
+Both use the configured OpenAI proxy. [OpenAI image generation](https://developers.openai.com/api/docs/guides/tools-image-generation)
 
 Every CLI command prints a spending summary to the console (stderr) when it ends,
 including failures and keyboard interrupts. For example:
@@ -340,6 +333,7 @@ totals; account-specific prices and future rate changes can differ. See
 Missing or malformed usage, interrupted streams, unsupported models, and unsupported
 tiers produce an explicitly unknown total with a known subtotal, rather than a zero
 charge. Each Codex drawing invocation counts as one ChatGPT-plan request.
+API-key drawings count as API requests with an unknown cost.
 Commands start a fresh total without querying the billing API.
 
 Every app-owned OpenAI request requires an explicit HTTP/HTTPS proxy:
@@ -348,6 +342,7 @@ Every app-owned OpenAI request requires an explicit HTTP/HTTPS proxy:
 export SHAD_HELPER_OPENAI_PROXY=http://127.0.0.1:7890
 UV_CACHE_DIR=.cache/uv uv run shad-helper login
 UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/audio-lecture
+UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/audio-lecture --api-key
 # Process several projects sequentially:
 UV_CACHE_DIR=.cache/uv uv run shad-helper notes jobs/lecture-1 jobs/lecture-2
 # Regenerate every project's notes and illustrations, then rebuild its PDF:
@@ -461,10 +456,10 @@ large “Требует проверки” passages. Missing essential formula/
 be flagged rather than invented. Notebook visuals
 contribute theory, formulas and explanatory comments, not executable code.
 For a hand-drawn figure, the notes model identifies the teaching step and cites
-the lecturer’s explanation. Codex's built-in image-generation tool receives the
+the lecturer’s explanation. The image-generation tool receives the
 selected drawing, up to three distinct views of its construction, and the relevant
 timestamped transcript. A visual check compares the generated PNG with the drawing
-and speech. A failed or uncertain verdict triggers one correction. Codex receives
+and speech. A failed or uncertain verdict triggers one correction. The tool receives
 the rejected PNG, the verifier’s reason, and the original evidence. The verifier
 checks the new PNG against the board and speech. Only a passing illustration goes
 into the notes. If a verified illustration is unavailable, the pipeline checks the

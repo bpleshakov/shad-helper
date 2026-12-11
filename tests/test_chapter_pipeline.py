@@ -176,8 +176,12 @@ def test_both_editions_use_ready_chapters_and_one_verified_figure(lecture, monke
 def test_single_edition_streams_with_a_current_sibling_and_replays_changed_evidence(
         lecture, monkeypatch, changed_last_frame):
     media, out, job, client, _ = lecture
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(chapter_pipeline, "PlanClient", factory)
     simulate_vision(monkeypatch, illustration=True)
     assert pipeline.run_pipeline([media], out, out, order="chronological")
+    factory.assert_called_once_with(out, proxy=None, api_key=None)
+    factory.reset_mock()
     if changed_last_frame:
         saved = read_json(job / "evidence.json")
         saved["visuals"][-1]["text"] = "Earlier extraction"
@@ -188,7 +192,8 @@ def test_single_edition_streams_with_a_current_sibling_and_replays_changed_evide
     verify = Mock(wraps=chapter_pipeline.finalize_illustrations)
     monkeypatch.setattr(chapter_pipeline, "finalize_illustrations", verify)
     monkeypatch.setattr(pipeline, "generate_notes", Mock(side_effect=AssertionError("late edition")))
-    assert pipeline.run_pipeline([media], out, out, order="logical")
+    assert pipeline.run_pipeline([media], out, out, order="logical", api_key="test-key")
+    assert factory.call_args_list and all(call.kwargs["api_key"] == "test-key" for call in factory.call_args_list)
     assert "shared_figures" in client.calls[0][1]
     assert bool(verify.call_count) == changed_last_frame
     assert ("shared_figures" in client.calls[-1][1]) != changed_last_frame

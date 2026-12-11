@@ -42,7 +42,8 @@ def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str
                  start: float = 0.0, duration: float | None = None,
                  vision_model: str = DEFAULT_VISION_MODEL, vision_mode: str = "frames",
                  rebuild: bool = False, order: str = "both",
-                 proxy: str | None = None, anki_collection: Path | None = None) -> bool:
+                 proxy: str | None = None, api_key: str | None = None,
+                 anki_collection: Path | None = None) -> bool:
     jobs = _jobs(media, out)
     orders = note_orders(order)
     completed, next_position = 0, 1
@@ -52,13 +53,13 @@ def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str
         try:
             with diagnostic_run(job, "run") as report:
                 print(f"{label}: {stage}", flush=True)
-                with ChapterPipeline(job, state_dir, rebuild=rebuild, proxy=proxy, order=order) as chapters:
+                with ChapterPipeline(job, state_dir, rebuild=rebuild, proxy=proxy, api_key=api_key, order=order) as chapters:
                     extract(source, job, language=language, start=start, duration=duration,
                             vision_model=vision_model, vision_mode=vision_mode, chapters=chapters)
                     stage = "notes"
                 if chapters.worker is None:
                     print(f"{label}: {stage}", flush=True)
-                    result = generate_notes(job, state_dir, rebuild=rebuild, proxy=proxy, order=order)
+                    result = generate_notes(job, state_dir, rebuild=rebuild, proxy=proxy, api_key=api_key, order=order)
                 else:
                     report["chapter_worker_overlap_seconds"] = chapter_overlap_seconds(report)
                     result = chapters.result
@@ -69,7 +70,7 @@ def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str
                 pdf = render(job, rebuild=rebuild, order=order)
                 stage = "anki"
                 print(f"{label}: {stage}", flush=True)
-                package = generate_anki(job, state_dir, pdf=pdf, rebuild=rebuild, proxy=proxy,
+                package = generate_anki(job, state_dir, pdf=pdf, rebuild=rebuild, proxy=proxy, api_key=api_key,
                                         anki_collection=anki_collection,
                                         minimum_position=next_position)
                 next_position = read_json(job / "anki" / "report.json")["end_position"] + 1

@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from itertools import takewhile
 from pathlib import Path
 
 
@@ -20,10 +21,12 @@ def parser() -> argparse.ArgumentParser:
                         help="App-owned ChatGPT credentials (default: .shad-helper/auth)")
     result.add_argument("--openai-proxy", help="HTTP/HTTPS proxy URL for OpenAI requests "
                         "(or SHAD_HELPER_OPENAI_PROXY; required for online commands)")
+    key_help = "Use the configured OpenAI API key for this command (default: ChatGPT login)"
+    result.add_argument("--api-key", action="store_true", help=key_help)
     commands = result.add_subparsers(dest="command", required=True)
     check = commands.add_parser("doctor", help="Check local dependencies and account-available models")
     check.add_argument("--smoke", type=Path, help="Transcribe a thirty-second audio or video excerpt")
-    login = commands.add_parser("login", help="Authorize this local app to use your ChatGPT plan")
+    login = commands.add_parser("login", help="Authorize your ChatGPT plan or check the configured API key")
     extract = commands.add_parser("extract", help="Extract resumable local lecture evidence")
     extract.add_argument("media", type=Path, help="Audio file or lecture video")
     extract.add_argument("--out", type=Path, required=True)
@@ -82,12 +85,14 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("--order", choices=tuple(NoteOrder), type=NoteOrder,
                         default=NoteOrder.CHRONOLOGICAL, help="Lecture notes edition to review")
     for command in (check, login, notes, anki, run):
+        command.add_argument("--api-key", action="store_true", default=argparse.SUPPRESS, help=key_help)
         command.add_argument("--openai-proxy", default=argparse.SUPPRESS,
                              help="HTTP/HTTPS proxy URL for OpenAI requests")
     return result
 
 
-def doctor(state_dir: Path = Path(".shad-helper/auth"), *, proxy: str | None = None) -> bool:
+def doctor(state_dir: Path = Path(".shad-helper/auth"), *, proxy: str | None = None,
+           use_api_key: bool = False) -> bool:
     from .openai_config import load_api_key
 
     packages = {name: importlib.util.find_spec(name) is not None for name in (
@@ -102,8 +107,11 @@ def doctor(state_dir: Path = Path(".shad-helper/auth"), *, proxy: str | None = N
         result = {"status": "not_checked", "models": [], "default_model": None,
                   "default_model_available": None}
         openai[source] = result
+        if source != ("api_key" if use_api_key else "chatgpt_login"):
+            result["message"] = "Credential not selected for this command."
+            continue
         try:
-            api_key = load_api_key() if source == "api_key" else ""
+            api_key = load_api_key() if use_api_key else None
             if source == "api_key" and not api_key:
                 result["message"] = "Set OPENAI_API_KEY in the environment or config/openai.env."
             elif source == "chatgpt_login" and not (Path(state_dir) / "credentials.json").is_file():
@@ -116,7 +124,7 @@ def doctor(state_dir: Path = Path(".shad-helper/auth"), *, proxy: str | None = N
                 from .openai_client import PlanClient
                 client = PlanClient(state_dir, proxy=proxy, api_key=api_key)
                 result["default_model"] = client.model
-                result["models"] = client.models(allow_fallback=False)
+                result["models"] = client.models()
                 result["status"] = "available"
                 result["default_model_available"] = client.model in result["models"]
                 if not result["default_model_available"]:
@@ -127,9 +135,9 @@ def doctor(state_dir: Path = Path(".shad-helper/auth"), *, proxy: str | None = N
             result.update(status="error", message="Invalid OpenAI configuration; check "
                           "credentials and the --openai-proxy or SHAD_HELPER_OPENAI_PROXY URL.")
         except (OSError, RuntimeError):
+            account = "the configured API key" if use_api_key else "the ChatGPT login (shad-helper login)"
             result.update(status="error", message="Could not check the OpenAI model catalog. "
-                          "Verify proxy connectivity, API key and account access; run shad-helper login "
-                          "if needed, then retry.")
+                          f"Verify proxy connectivity and {account}.")
     print(json.dumps({"python": sys.version.split()[0], "platform": platform.platform(),
                       "architecture": platform.machine(), "packages": packages,
                       "tools": tools, "cache": os.environ["HF_HOME"], "openai": openai}, indent=2))
@@ -138,7 +146,18 @@ def doctor(state_dir: Path = Path(".shad-helper/auth"), *, proxy: str | None = N
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    options = list(takewhile(lambda arg: arg != "--", argv))
+    use_api_key = "--api-key" in options
+    if use_api_key:
+        # Keep a batch's positional paths together when the flag appears between them.
+        argv = ["--api-key", *(arg for arg in options if arg != "--api-key"), *argv[len(options):]]
+    command_parser = parser()
+    args = command_parser.parse_args(argv)
+    if args.api_key and not use_api_key:
+        command_parser.error("spell out --api-key to select API billing")
+    if use_api_key and args.command in ("extract", "render", "review"):
+        command_parser.error(f"{args.command} runs locally and does not take --api-key")
     from .openai_usage import command_usage
 
     with command_usage(args.command):
@@ -152,12 +171,23 @@ def _run(args) -> int:
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     try:
         if args.command == "doctor":
-            healthy = doctor(args.state_dir, proxy=args.openai_proxy)
+            healthy = doctor(args.state_dir, proxy=args.openai_proxy, use_api_key=args.api_key)
             if args.smoke:
                 from .extraction import extract
                 extract(args.smoke, Path(".shad-helper/smoke"), duration=30, vision_model="off")
             return 0 if healthy else 1
+        api_key = None
+        if args.api_key and not getattr(args, "manual", False):
+            from .openai_config import load_api_key
+            api_key = load_api_key()
+            if not api_key:
+                raise ValueError("--api-key requires OPENAI_API_KEY in the environment or config/openai.env.")
         if args.command == "login":
+            if api_key:
+                from .openai_client import PlanClient
+                PlanClient(args.state_dir, proxy=args.openai_proxy, api_key=api_key).models()
+                print("OpenAI API key authenticated.")
+                return 0
             from .auth import login
             account = login(args.state_dir, proxy=args.openai_proxy)
             print(f"Signed in: {account.get('email') or account.get('subject')}")
@@ -189,7 +219,7 @@ def _run(args) -> int:
                     with diagnostic_run(job, "notes"):
                         result = generate_notes(job, args.state_dir, imported=args.imported,
                                                 manual=args.manual, rebuild=args.rebuild,
-                                                proxy=args.openai_proxy, order=args.order)
+                                                proxy=args.openai_proxy, api_key=api_key, order=args.order)
                         if not args.manual:
                             from .rendering import render
                             primary = note_orders(args.order)[0].project(job.resolve())
@@ -239,7 +269,7 @@ def _run(args) -> int:
             from .jobs import read_json
             if len(args.jobs) == 1:
                 print(generate_anki(args.jobs[0], args.state_dir, pdf=args.pdf,
-                                    rebuild=args.rebuild, proxy=args.openai_proxy,
+                                    rebuild=args.rebuild, proxy=args.openai_proxy, api_key=api_key,
                                     anki_collection=args.anki_collection))
                 return 0
             if args.pdf is not None:
@@ -256,7 +286,7 @@ def _run(args) -> int:
                 try:
                     print(f"{label}: anki", flush=True)
                     package = generate_anki(job, args.state_dir, pdf=None,
-                                            rebuild=args.rebuild, proxy=args.openai_proxy,
+                                            rebuild=args.rebuild, proxy=args.openai_proxy, api_key=api_key,
                                             anki_collection=args.anki_collection,
                                             minimum_position=next_position)
                     next_position = read_json(job / "anki" / "report.json")["end_position"] + 1
@@ -274,7 +304,7 @@ def _run(args) -> int:
                                      language=args.language, start=args.start,
                                      duration=args.duration, vision_model=args.vision_model,
                                      vision_mode=args.vision_mode,
-                                     rebuild=args.rebuild, proxy=args.openai_proxy, order=args.order,
+                                     rebuild=args.rebuild, proxy=args.openai_proxy, api_key=api_key, order=args.order,
                                      anki_collection=args.anki_collection)
             return 0 if completed else 1
         return 0

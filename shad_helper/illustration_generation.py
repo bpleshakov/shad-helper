@@ -95,7 +95,7 @@ def drawing_candidate(job, block, client, context, images, check_schema, archive
         images = [*images, ("REJECTED", previous_image)]
     inputs = {"illustration_id": block["illustration_id"], "crop_id": block.get("illustration_crop_id", ""),
               "model": getattr(client, "model", None), "reasoning": DEFAULT_REASONING_EFFORT,
-              "generator": "codex exec",
+              "generator": getattr(client, "image_generator", "codex exec"),
               "instructions": drawing_instructions(instructions, images),
               "context": context, "images": [{"label": label, "file": str(path.relative_to(Path(job).resolve())),
                                               "sha256": sha256_file(path)} for label, path in images],

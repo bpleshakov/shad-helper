@@ -1,17 +1,15 @@
-"""Streaming Responses API, preferring an API key with ChatGPT-login fallback."""
+"""Streaming Responses API with the credentials selected for the command."""
 
 import base64
 import json
-import sys
 from pathlib import Path
 
 import httpx
 
 from shad_helper.auth import RESOURCE, PlanAccessError, access_token, http_error
 from shad_helper.chapter_progress import check_cancelled, notes_connection
-from shad_helper.codex_images import generate_drawing
+from shad_helper.codex_images import drawing_instructions, generate_drawing
 from shad_helper.network import openai_http_client, resolve_openai_proxy
-from shad_helper.openai_config import load_api_key
 from shad_helper.openai_usage import track_request
 
 DEFAULT_MODEL = "gpt-6.3-astra"
@@ -103,7 +101,7 @@ def _events(response):
                 raise ResponseError("OpenAI returned a malformed streaming event.") from exc
 
 
-def _stream_text(response, *, api_key=False, usage_recorder=None):
+def _stream_output(response, *, api_key=False, usage_recorder=None, image_generation=False):
     deltas = []
     for event in _events(response):
         if not isinstance(event, dict):
@@ -133,6 +131,15 @@ def _stream_text(response, *, api_key=False, usage_recorder=None):
             result = event.get("response", {})
             if result.get("status") != "completed":
                 raise ResponseError("OpenAI completion event did not confirm a completed response.")
+            if image_generation:
+                images = [item for item in result.get("output", []) if item.get("type") == "image_generation_call"]
+                if (len(images) != 1 or images[0].get("status") != "completed"
+                        or not isinstance(images[0].get("result"), str)):
+                    raise ResponseError("OpenAI did not return one completed illustration.")
+                try:
+                    return base64.b64decode(images[0]["result"], validate=True)
+                except ValueError as exc:
+                    raise ResponseError("OpenAI returned invalid base64 image data.") from exc
             output = []
             for item in result.get("output", []):
                 for content in item.get("content", []):
@@ -150,31 +157,14 @@ class PlanClient:
         self.model = model
         self.proxy = resolve_openai_proxy(proxy)
         self.transport = transport
-        self._api_key = load_api_key() if api_key is None else api_key.strip() or None
+        self._api_key = (api_key or "").strip() or None
         self.token_provider = token_provider or (lambda: access_token(
             self.state_dir, proxy=self.proxy, transport=self.transport))
         self.request_recorder = request_recorder
         self._available_models = None
 
-    def _fallback_to_login(self, error):
-        if (not self._api_key or not isinstance(error.code, str)
-                or error.code not in CREDIT_EXHAUSTED_CODES):
-            return False
-        self._api_key = None
-        self._available_models = None
-        print("OpenAI API credits exhausted; switching to saved ChatGPT login.", file=sys.stderr)
-        return True
-
-    def models(self, *, allow_fallback: bool = True) -> list[str]:
-        """List models; disable fallback to check the current credentials independently."""
-        try:
-            return self._models()
-        except PlanAccessError as exc:
-            if not allow_fallback or not self._fallback_to_login(exc):
-                raise
-            return self._models()
-
-    def _models(self) -> list[str]:
+    def models(self, *, allow_fallback: bool = False) -> list[str]:
+        """List the selected account's models. Older callers may still pass allow_fallback."""
         url = f"{RESOURCE}/models"
         source = "OpenAI API" if self._api_key else "ChatGPT"
         headers = {"Authorization": f"Bearer {self._api_key or self.token_provider()}"}
@@ -204,12 +194,7 @@ class PlanClient:
         return self.complete_payload(payload)
 
     def complete_payload(self, payload: bytes) -> dict:
-        try:
-            raw = self._complete(payload)
-        except PlanAccessError as exc:
-            if not self._fallback_to_login(exc):
-                raise
-            raw = self._complete(payload)
+        raw = self._complete(payload)
         try:
             value = json.loads(raw)
         except ValueError as exc:
@@ -218,11 +203,20 @@ class PlanClient:
             raise ResponseError("OpenAI output must be a JSON object.")
         return value
 
+    @property
+    def image_generator(self) -> str:
+        return "OpenAI Responses API" if self._api_key else "codex exec"
+
     def generate_image(self, instructions: str, text: str, *, images: list[tuple[str, Path]]) -> bytes:
         import pymupdf
 
-        data = generate_drawing(instructions, text, _image_data(images)[0], model=self.model,
-                                effort=DEFAULT_REASONING_EFFORT, proxy=self.proxy)
+        if self._api_key:
+            payload = self.request_payload(self.model, drawing_instructions(instructions, images), text,
+                                           images=images, image_generation=True)
+            data = self._complete(payload, image_generation=True)
+        else:
+            data = generate_drawing(instructions, text, _image_data(images)[0], model=self.model,
+                                    effort=DEFAULT_REASONING_EFFORT, proxy=self.proxy)
         try:
             # The decoder also accepts a truncated PNG missing its terminal IEND chunk.
             if (not data.startswith(b"\x89PNG\r\n\x1a\n")
@@ -230,11 +224,11 @@ class PlanClient:
                 raise ValueError("Incomplete PNG")
             pymupdf.Pixmap(data)
         except (ValueError, RuntimeError, pymupdf.mupdf.FzErrorBase) as exc:
-            raise ResponseError("Codex returned an invalid PNG illustration.") from exc
+            raise ResponseError(f"{self.image_generator} returned an invalid PNG illustration.") from exc
         return data
 
     @staticmethod
-    def request_payload(model, instructions, text, schema=None, *, pdf=None, images=None):
+    def request_payload(model, instructions, text, schema=None, *, pdf=None, images=None, image_generation=False):
         """Serialize the bytes sent to the Responses endpoint, including ordered attachments."""
         content = [{"type": "input_text", "text": text}]
         if pdf is not None:
@@ -257,9 +251,12 @@ class PlanClient:
         body = {"model": model, "reasoning": {"effort": DEFAULT_REASONING_EFFORT}, "instructions": instructions, "input": [{"role": "user", "content": content}], "store": False, "stream": True}
         if schema is not None:
             body["text"] = {"format": {"type": "json_schema", "name": "lecture_notes", "schema": _strict_schema(schema), "strict": True}}
+        if image_generation:
+            body["tools"] = [{"type": "image_generation", "output_format": "png"}]
+            body["tool_choice"] = {"type": "image_generation"}
         return _serialize(body)
 
-    def _complete(self, payload):
+    def _complete(self, payload, *, image_generation=False):
         available = self.models() if self._available_models is None else self._available_models
         if self.model not in available:
             account = "configured OpenAI API key" if self._api_key else "signed-in ChatGPT account"
@@ -283,8 +280,8 @@ class PlanClient:
                     response.read()
                     raise http_error(response, api_key=bool(self._api_key))
                 try:
-                    return _stream_text(response, api_key=bool(self._api_key),
-                                        usage_recorder=usage_recorder)
+                    return _stream_output(response, api_key=bool(self._api_key),
+                                          usage_recorder=usage_recorder, image_generation=image_generation)
                 except (KeyError, TypeError, AttributeError) as exc:
                     raise ResponseError("OpenAI returned malformed response content.") from exc
         except httpx.HTTPError as exc:

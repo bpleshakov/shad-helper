@@ -160,15 +160,15 @@ def test_unreported_usage_marks_total_unknown(tmp_path, capsys, failure):
     assert "unpriced API requests: 1" in output
 
 
-def test_credit_rejection_and_login_fallback_do_not_add_api_cost(tmp_path, capsys, monkeypatch):
+def test_credit_rejection_does_not_add_api_cost_or_use_login(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("OPENAI_ADMIN_KEY", "unused-admin-secret")
     model, requests = client(tmp_path, [
-        httpx.Response(429, json={"error": {"code": "credit_balance_exhausted"}}), sse(response())])
-    with command_usage("notes"):
+        httpx.Response(429, json={"error": {"code": "credit_balance_exhausted"}})])
+    with command_usage("notes"), pytest.raises(PlanAccessError):
         model.complete("Instructions", "Chapter")
     output = capsys.readouterr().err
     assert "estimated API cost $0.000000" in output
-    assert "API requests: 1; ChatGPT-plan requests: 1" in output
+    assert "API requests: 1; ChatGPT-plan requests: 0" in output
     assert "unknown" not in output
     assert {r.url.path for r in requests} == {"/v1/models", "/v1/responses"}
     assert all("unused-admin-secret" not in r.headers["Authorization"] for r in requests)
@@ -185,9 +185,10 @@ def test_invalid_input_makes_no_chargeable_attempt(tmp_path, capsys):
 @pytest.mark.parametrize("failure", [None, RuntimeError("Failed after generation"), KeyboardInterrupt()])
 def test_cli_reports_spending_after_success_failure_and_interrupt(
         tmp_path, monkeypatch, capsys, failure):
-    model, _ = client(tmp_path, [sse(response())])
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
-    def generate(job, *args, **kwargs):
+    def generate(job, *args, api_key, **kwargs):
+        model, _ = client(tmp_path, [sse(response())], api_key=api_key)
         model.complete("Instructions", "Chapter")
         if failure is not None:
             raise failure
@@ -198,9 +199,9 @@ def test_cli_reports_spending_after_success_failure_and_interrupt(
         render=Mock(return_value=Path("main.pdf"))))
     if isinstance(failure, KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
-            cli.main(["notes", str(tmp_path)])
+            cli.main(["notes", str(tmp_path), "--api-key"])
     else:
-        assert cli.main(["notes", str(tmp_path)]) == (1 if failure else 0)
+        assert cli.main(["notes", str(tmp_path), "--api-key"]) == (1 if failure else 0)
     output = capsys.readouterr().err
     assert output.count("OpenAI spending [notes]") == 1
     assert "estimated API cost $0.013200" in output
@@ -210,22 +211,22 @@ def test_cli_reports_spending_after_success_failure_and_interrupt(
     assert "estimated API cost $0.000000" in capsys.readouterr().err
 
 
-def test_cli_batch_combines_projects_and_counts_plan_usage_separately(
-        tmp_path, monkeypatch, capsys):
-    models = [client(tmp_path, [sse(response())])[0],
-              client(tmp_path, [sse(response())])[0],
-              client(tmp_path, [sse(response())], api_key="")[0]]
-    clients = iter(models)
+@pytest.mark.parametrize(("flags", "summary"), [
+    ([], "estimated API cost $0.000000; API requests: 0; ChatGPT-plan requests: 3."),
+    (["--api-key"], "estimated API cost $0.039600; API requests: 3; ChatGPT-plan requests: 0."),
+])
+def test_cli_batch_combines_projects_using_selected_credential(tmp_path, monkeypatch, capsys, flags, summary):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
-    def generate(job, *args, **kwargs):
-        next(clients).complete("Instructions", "Chapter")
+    def generate(job, *args, api_key, **kwargs):
+        model, _ = client(tmp_path, [sse(response())], api_key=api_key)
+        model.complete("Instructions", "Chapter")
         return job / "notes/chronological/main.tex"
 
     monkeypatch.setitem(sys.modules, "shad_helper.notes", SimpleNamespace(generate_notes=generate))
     monkeypatch.setitem(sys.modules, "shad_helper.rendering", SimpleNamespace(
         render=Mock(return_value=Path("main.pdf"))))
-    assert cli.main(["notes", *(str(tmp_path / str(index)) for index in range(3))]) == 0
+    assert cli.main(["notes", *(str(tmp_path / str(index)) for index in range(3)), *flags]) == 0
     output = capsys.readouterr()
     assert "3 completed, 0 failed" in output.out
-    assert output.err == ("OpenAI spending [notes]: estimated API cost $0.026400; "
-                          "API requests: 2; ChatGPT-plan requests: 1.\n")
+    assert output.err == f"OpenAI spending [notes]: {summary}\n"

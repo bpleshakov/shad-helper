@@ -486,12 +486,13 @@ def test_import_accepts_final_coverage_and_references_to_a_later_figure(tmp_path
 
     class ImportClient(Client):
         def __init__(self, *args, **kwargs):
+            assert kwargs["api_key"] == "test-key"
             super().__init__()
             clients.append(self)
 
     monkeypatch.setattr("shad_helper.openai_client.PlanClient", ImportClient)
     monkeypatch.setattr(rendering, "validate_chapter_latex", lambda *args, **kwargs: None)
-    assert notes.generate_notes(tmp_path, tmp_path / "auth",
+    assert notes.generate_notes(tmp_path, tmp_path / "auth", api_key="test-key",
                                 order="chronological", imported=imported).exists()
     result = read_json(tmp_path / "notes.json")
     assert result["chapters"][0]["blocks"][0]["figure_refs"] == [target]

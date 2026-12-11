@@ -1205,7 +1205,7 @@ def _import_with_shared_figures(job, evidence, incoming, order, shared, resoluti
 @record_run("notes")
 def generate_notes(job: Path, state_dir: Path, *, imported: Path | None = None,
                    manual: bool = False, client=None, rebuild: bool = False,
-                   proxy: str | None = None, order: str = "both") -> Path:
+                   proxy: str | None = None, api_key: str | None = None, order: str = "both") -> Path:
     """Write the selected projects and return their primary TeX path or a handoff."""
     from .extraction import assert_extraction_complete
 
@@ -1240,7 +1240,7 @@ def generate_notes(job: Path, state_dir: Path, *, imported: Path | None = None,
                     sibling = next(other for other in NoteOrder if other != edition)
                     canonical = published_figures(job, evidence, sibling)
             result = _run_notes(job, state_dir, evidence, incoming=incoming, manual=manual,
-                                client=client, proxy=proxy, order=edition, paired=paired,
+                                client=client, proxy=proxy, api_key=api_key, order=edition, paired=paired,
                                 canonical=canonical)
             info["status"] = "handoff" if result == handoff else "completed"
             results.append(result)
@@ -1261,7 +1261,7 @@ def generate_notes(job: Path, state_dir: Path, *, imported: Path | None = None,
 
 
 def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: bool, client,
-               proxy: str | None, order: NoteOrder, paired=False, canonical=None) -> Path:
+               proxy: str | None, api_key: str | None, order: NoteOrder, paired=False, canonical=None) -> Path:
     from .illustrations import illustration_index
     from .rendering import RenderError
 
@@ -1314,7 +1314,7 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
             from .openai_client import PlanClient
 
             try:
-                client = PlanClient(state_dir, proxy=proxy)
+                client = PlanClient(state_dir, proxy=proxy, api_key=api_key)
             except ValueError:
                 print("Visual verification unavailable; preserving source crops for review.")
         parts = []
@@ -1339,7 +1339,7 @@ def _run_notes(job: Path, state_dir: Path, evidence: dict, *, incoming, manual: 
         from .openai_client import PlanClient, ResponseError
 
         try:
-            client = client or PlanClient(state_dir, proxy=proxy)
+            client = client or PlanClient(state_dir, proxy=proxy, api_key=api_key)
             if paired:
                 return _draft_editions(job, evidence, outline, client, contexts, resolutions)
             if shared is not None:

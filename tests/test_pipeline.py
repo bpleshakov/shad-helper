@@ -47,20 +47,21 @@ def test_runs_all_stages_for_each_file_and_forwards_options(media, stages, tmp_p
     state, collection = tmp_path / "auth", tmp_path / "collection.anki2"
     assert pipeline.run_pipeline(media[:2], tmp_path / "out", state, language="en", start=10,
                                  duration=30, vision_model="35b", vision_mode=mode, rebuild=True,
-                                 proxy="http://localhost:8080", anki_collection=collection)
+                                 proxy="http://localhost:8080", api_key="test-key", anki_collection=collection)
     jobs = [item.args[1] for item in stages.extract.call_args_list]
     expected = []
     for index, (source, job) in enumerate(zip(media, jobs)):
         expected.extend([
             call.extract(source, job, language="en", start=10, duration=30,
                          vision_model="35b", vision_mode=mode, chapters=ANY),
-            call.generate_notes(job, state, rebuild=True, proxy="http://localhost:8080", order="both"),
+            call.generate_notes(job, state, rebuild=True, proxy="http://localhost:8080", api_key="test-key", order="both"),
             call.render(job, rebuild=True, order="both"),
             call.generate_anki(job, state, pdf=job / "notes/chronological" / "main.pdf", rebuild=True,
-                               proxy="http://localhost:8080", anki_collection=collection,
+                               proxy="http://localhost:8080", api_key="test-key", anki_collection=collection,
                                minimum_position=1 if index == 0 else 103),
         ])
     assert stages.mock_calls == expected
+    assert all(call.kwargs["chapters"].api_key == "test-key" for call in stages.extract.call_args_list)
     assert len(set(jobs)) == 2
     output = capsys.readouterr()
     assert "2 completed, 0 failed" in output.out
@@ -239,7 +240,8 @@ def test_batch_exports_real_independent_packages_with_disjoint_positions(
                           for field in ("Statement", "Full proof")]},
     ]}
     client = SimpleNamespace(model=anki.DEFAULT_MODEL, complete=Mock(return_value=response))
-    monkeypatch.setattr(anki, "PlanClient", lambda state, **kwargs: client)
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(anki, "PlanClient", factory)
     monkeypatch.setattr(pipeline, "extract", lambda source, job, **kwargs:
                         write_json(job / "evidence.json", {"media": {"path": str(source)}}))
     monkeypatch.setattr(pipeline, "generate_notes",
@@ -255,7 +257,8 @@ def test_batch_exports_real_independent_packages_with_disjoint_positions(
 
     monkeypatch.setattr(pipeline, "render", render)
     assert pipeline.run_pipeline(media[:2], tmp_path / "out", tmp_path / "auth",
-                                 anki_collection=collection)
+                                 anki_collection=collection, api_key="test-key")
+    assert factory.call_args_list == [call(tmp_path / "auth", proxy=None, api_key="test-key")] * 2
     packages = sorted((tmp_path / "out").glob("*/anki/*.apkg"))
     assert [package.name for package in packages] == ["lecture-0.apkg", "lecture-1.apkg"]
     decks, guids, ranges = [], [], []

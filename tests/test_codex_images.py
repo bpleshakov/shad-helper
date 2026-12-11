@@ -1,3 +1,4 @@
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -83,6 +84,49 @@ def test_drawing_uses_proxied_codex_login_and_its_own_generated_file(image_run):
     assert "Illustrate this construction." in prompt and "Меняем корень и потомка." in prompt
     assert prompt.index("PRIMARY board") < prompt.index("VIEW later")
     assert "user:pass" not in prompt and "потомка" not in str(args)
+
+
+@pytest.mark.parametrize("outcome", ["png", "no_image", "two_images", "incomplete", "invalid_base64", "invalid_png"])
+def test_api_key_drawing_uses_responses_image_tool(tmp_path, monkeypatch, outcome):
+    source = tmp_path / "board.png"
+    Image.new("RGB", (12, 8), "blue").save(source)
+    png = source.read_bytes()
+    encoded = base64.b64encode(png).decode()
+    image = {"type": "image_generation_call", "status": "completed", "result": encoded}
+    outputs = {"png": [image], "no_image": [], "two_images": [image, image],
+               "incomplete": [{**image, "status": "failed"}],
+               "invalid_base64": [{**image, "result": "%%"}],
+               "invalid_png": [{**image, "result": base64.b64encode(png[:-12]).decode()}]}
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("Unexpected Codex subprocess"))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.headers["Authorization"] == "Bearer selected-key"
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "test-model"}]})
+        body = json.loads(request.content)
+        assert body["model"] == "test-model"
+        assert body["tools"] == [{"type": "image_generation", "output_format": "png"}]
+        assert body["tool_choice"] == {"type": "image_generation"}
+        assert body["input"][0]["content"] == [
+            {"type": "input_text", "text": "Lecture context"},
+            {"type": "input_text", "text": "PRIMARY board"},
+            {"type": "input_image", "detail": "high", "image_url": "data:image/png;base64," + encoded},
+        ]
+        event = {"type": "response.completed", "response": {"status": "completed", "output": outputs[outcome]}}
+        return httpx.Response(200, text="data: " + json.dumps(event) + "\n\n")
+
+    client = PlanClient(tmp_path, model="test-model", proxy="http://proxy.example:8080", api_key="selected-key",
+                        transport=httpx.MockTransport(handle), token_provider=lambda: pytest.fail("Unexpected login"))
+    with command_usage("notes") as usage:
+        if outcome == "png":
+            assert client.generate_image("Draw", "Lecture context", images=[("PRIMARY board", source)]) == png
+        else:
+            with pytest.raises(ResponseError):
+                client.generate_image("Draw", "Lecture context", images=[("PRIMARY board", source)])
+    assert [r.url.path for r in requests] == ["/v1/models", "/v1/responses"]
+    assert (usage.api_requests, usage.plan_requests, usage.unknown_requests) == (1, 0, 1)
 
 
 @pytest.mark.parametrize("failure", ["exit", "missing", "incomplete", "wrong_session",

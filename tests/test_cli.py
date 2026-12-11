@@ -28,6 +28,7 @@ def isolated_environment(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("position", ["global", "local"])
 def test_run_forwards_multiple_files_and_stage_options(monkeypatch, tmp_path, position):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     run = Mock(return_value=True)
     monkeypatch.setitem(sys.modules, "shad_helper.pipeline", SimpleNamespace(run_pipeline=run))
     state, out = tmp_path / "auth", tmp_path / "jobs"
@@ -36,17 +37,17 @@ def test_run_forwards_multiple_files_and_stage_options(monkeypatch, tmp_path, po
     proxy = "http://configured-proxy:8080"
     arguments = ["--state-dir", str(state)]
     if position == "global":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
     arguments.extend(["run", *(str(file) for file in files), "--out", str(out),
                       "--start", "30", "--duration", "60", "--language", "en",
                       "--vision-model", "4b", "--vision-mode", "video",
                       "--rebuild", "--anki-collection", str(collection)])
     if position == "local":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
 
     assert main(arguments) == 0
     run.assert_called_once_with(files, out, state, language="en", start=30, duration=60,
-                                vision_model="4b", vision_mode="video", rebuild=True, proxy=proxy,
+                                vision_model="4b", vision_mode="video", rebuild=True, proxy=proxy, api_key="test-key",
                                 anki_collection=collection, order="both")
 
 
@@ -58,7 +59,7 @@ def test_run_defaults_and_batch_exit_status(monkeypatch, tmp_path, completed):
     run.assert_called_once_with([cli.Path("lecture.mp4")], cli.Path("jobs"),
                                 cli.Path(".shad-helper/auth"), language="ru", start=0,
                                 duration=None, vision_model="35b", vision_mode="frames", rebuild=False,
-                                proxy=None, anki_collection=None, order="both")
+                                proxy=None, api_key=None, anki_collection=None, order="both")
 
 
 @pytest.mark.parametrize("arguments", [
@@ -79,6 +80,7 @@ def test_run_rejects_missing_inputs_output_or_unknown_model(monkeypatch, argumen
 
 @pytest.mark.parametrize("position", ["global", "local"])
 def test_anki_forwards_pdf_rebuild_state_and_proxy(monkeypatch, tmp_path, position):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     generate = Mock(return_value=tmp_path / "deck.apkg")
     monkeypatch.setitem(sys.modules, "shad_helper.anki", SimpleNamespace(generate_anki=generate))
     state, job, pdf = tmp_path / "auth", tmp_path / "lecture", tmp_path / "notes.pdf"
@@ -86,13 +88,13 @@ def test_anki_forwards_pdf_rebuild_state_and_proxy(monkeypatch, tmp_path, positi
     arguments = ["--state-dir", str(state)]
     proxy = "http://configured-proxy:8080"
     if position == "global":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
     arguments.extend(["anki", str(job), "--pdf", str(pdf), "--rebuild",
                       "--anki-collection", str(collection)])
     if position == "local":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
     assert main(arguments) == 0
-    generate.assert_called_once_with(job, state, pdf=pdf, rebuild=True, proxy=proxy,
+    generate.assert_called_once_with(job, state, pdf=pdf, rebuild=True, proxy=proxy, api_key="test-key",
                                      anki_collection=collection)
 
 
@@ -102,7 +104,7 @@ def test_anki_defaults_and_failure_exit_code(monkeypatch, tmp_path, capsys):
     job = tmp_path / "lecture"
     assert main(["anki", str(job)]) == 1
     generate.assert_called_once_with(job, cli.Path(".shad-helper/auth"),
-                                     pdf=None, rebuild=False, proxy=None, anki_collection=None)
+                                     pdf=None, rebuild=False, proxy=None, api_key=None, anki_collection=None)
     assert "finished PDF" in capsys.readouterr().err
 
 
@@ -126,22 +128,23 @@ def anki_batch(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("position", ["global", "local"])
-def test_anki_batch_runs_in_order_and_forwards_options(anki_batch, tmp_path, position, capsys):
+def test_anki_batch_runs_in_order_and_forwards_options(anki_batch, tmp_path, position, capsys, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     jobs, generate = anki_batch
     jobs = jobs[::-1]
     state, collection = tmp_path / "auth", tmp_path / "collection.anki2"
     proxy = "http://configured-proxy:8080"
     arguments = ["--state-dir", str(state)]
     if position == "global":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
     arguments.extend(["anki", *(str(job) for job in jobs), "--rebuild",
                       "--anki-collection", str(collection)])
     if position == "local":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
 
     assert main(arguments) == 0
     assert generate.call_args_list == [
-        call(job, state, pdf=None, rebuild=True, proxy=proxy, anki_collection=collection,
+        call(job, state, pdf=None, rebuild=True, proxy=proxy, api_key="test-key", anki_collection=collection,
              minimum_position=minimum)
         for job, minimum in zip(jobs, (1, 103, 106), strict=True)
     ]
@@ -165,7 +168,7 @@ def test_anki_batch_continues_after_failure_without_using_stale_report(anki_batc
     generate.side_effect = fail_middle
     assert main(["anki", *(str(job) for job in jobs)]) == 1
     assert generate.call_args_list == [
-        call(job, cli.Path(".shad-helper/auth"), pdf=None, rebuild=False, proxy=None,
+        call(job, cli.Path(".shad-helper/auth"), pdf=None, rebuild=False, proxy=None, api_key=None,
              anki_collection=None, minimum_position=minimum)
         for job, minimum in zip(jobs, (1, 103, 103), strict=True)
     ]
@@ -246,6 +249,37 @@ def doctor_catalog(monkeypatch, tmp_path):
     return state_dir, factory, models
 
 
+def test_login_with_api_key_validates_catalog_only(doctor_catalog, monkeypatch, capsys):
+    state_dir, factory, models = doctor_catalog
+    before = (state_dir / "credentials.json").read_bytes()
+    monkeypatch.setenv("OPENAI_API_KEY", "configured-test-key")
+    login = Mock(side_effect=AssertionError("Unexpected subscription sign-in"))
+    monkeypatch.setitem(sys.modules, "shad_helper.auth", SimpleNamespace(login=login))
+    assert main(["--api-key", "--state-dir", str(state_dir), "login"]) == 0
+    factory.assert_called_once_with(state_dir, proxy=None, api_key="configured-test-key")
+    models.assert_called_once_with()
+    login.assert_not_called()
+    captured = capsys.readouterr()
+    assert "API key authenticated" in captured.out
+    assert "configured-test-key" not in captured.out + captured.err
+    assert (state_dir / "credentials.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("command", [["login"], ["notes", "job"], ["anki", "job"],
+                                     ["run", "lecture.mp4", "--out", "jobs"]])
+def test_explicit_key_required_before_work(command, capsys):
+    assert main([*command, "--api-key"]) == 1
+    assert "--api-key requires OPENAI_API_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("arguments", [["--api", "doctor"], ["notes", "--api-k", "--", "--api-key"]])
+def test_abbreviated_flag_cannot_select_api_billing(arguments, capsys):
+    with pytest.raises(SystemExit) as caught:
+        main(arguments)
+    assert caught.value.code == 2
+    assert "spell out --api-key" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("available", [
     ["gpt-6-astra", "another-model"], ["gpt-6.1-sol"], [],
 ])
@@ -261,8 +295,8 @@ def test_doctor_reports_account_models_and_default_availability(doctor_catalog, 
     assert login["default_model_available"] is ("gpt-6-astra" in available)
     assert report["openai"]["api_key"]["status"] == "not_checked"
     assert all(report["packages"].values())
-    factory.assert_called_once_with(state_dir, proxy=None, api_key="")
-    models.assert_called_once_with(allow_fallback=False)
+    factory.assert_called_once_with(state_dir, proxy=None, api_key=None)
+    models.assert_called_once_with()
 
 
 @pytest.mark.parametrize("source", ["environment", "file"])
@@ -275,13 +309,13 @@ def test_doctor_checks_api_key_without_saved_login(
     else:
         (tmp_path / "config").mkdir()
         (tmp_path / "config/openai.env").write_text("OPENAI_API_KEY=private-key\n")
-    assert main(["--state-dir", str(state_dir), "doctor"]) == 0
+    assert main(["--state-dir", str(state_dir), "doctor", "--api-key"]) == 0
     captured = capsys.readouterr()
     report = json.loads(captured.out)
     assert report["openai"]["api_key"]["status"] == "available"
     assert report["openai"]["chatgpt_login"]["status"] == "not_checked"
     factory.assert_called_once_with(state_dir, proxy=None, api_key="private-key")
-    models.assert_called_once_with(allow_fallback=False)
+    models.assert_called_once_with()
     assert "private-key" not in captured.out + captured.err
     assert not (state_dir / ".lock").exists()
 
@@ -297,15 +331,20 @@ def test_doctor_missing_or_invalid_key_does_not_block_login(
     (tmp_path / "config").mkdir()
     (tmp_path / "config/openai.env").write_text(contents)
 
-    assert main(["--state-dir", str(state_dir), "doctor"]) == 0
+    assert main(["--state-dir", str(state_dir), "doctor", "--api-key"]) == 0
     captured = capsys.readouterr()
     report = json.loads(captured.out)["openai"]
     assert report["api_key"]["status"] == status
-    assert report["api_key"]["models"] == []
-    assert report["chatgpt_login"]["status"] == "available"
-    factory.assert_called_once_with(state_dir, proxy=None, api_key="")
-    models.assert_called_once_with(allow_fallback=False)
+    assert report["chatgpt_login"]["status"] == "not_checked"
+    factory.assert_not_called()
     assert "private-key" not in captured.out + captured.err
+
+    assert main(["--state-dir", str(state_dir), "doctor"]) == 0
+    report = json.loads(capsys.readouterr().out)["openai"]
+    assert report["api_key"]["status"] == "not_checked"
+    assert report["chatgpt_login"]["status"] == "available"
+    factory.assert_called_once_with(state_dir, proxy=None, api_key=None)
+    models.assert_called_once_with()
 
 
 @pytest.mark.parametrize("key", ["", "  "])
@@ -316,15 +355,17 @@ def test_doctor_explicit_empty_key_disables_file_key(
     (tmp_path / "config/openai.env").write_text("OPENAI_API_KEY=private-key\n")
     monkeypatch.setenv("OPENAI_API_KEY", key)
 
-    assert main(["--state-dir", str(state_dir), "doctor"]) == 0
+    assert main(["--state-dir", str(state_dir), "doctor", "--api-key"]) == 0
     report = json.loads(capsys.readouterr().out)["openai"]
     assert report["api_key"]["status"] == "not_checked"
-    assert report["chatgpt_login"]["status"] == "available"
-    factory.assert_called_once_with(state_dir, proxy=None, api_key="")
+    assert "OPENAI_API_KEY" in report["api_key"]["message"]
+    assert report["chatgpt_login"]["status"] == "not_checked"
+    factory.assert_not_called()
 
 
 @pytest.mark.parametrize("missing", ["credentials", "proxy", "explicit_blank", "dependency"])
-def test_doctor_skips_catalog_without_required_setup(doctor_catalog, monkeypatch, capsys, missing):
+@pytest.mark.parametrize("use_api_key", [False, True])
+def test_doctor_skips_catalog_without_required_setup(doctor_catalog, monkeypatch, capsys, missing, use_api_key):
     state_dir, factory, models = doctor_catalog
     proxy = None
     if missing != "credentials":
@@ -340,7 +381,7 @@ def test_doctor_skips_catalog_without_required_setup(doctor_catalog, monkeypatch
     else:
         monkeypatch.setattr(cli.importlib.util, "find_spec",
                             lambda name: None if name == "httpx" else SimpleNamespace())
-    assert cli.doctor(state_dir, proxy=proxy) is (missing != "dependency")
+    assert cli.doctor(state_dir, proxy=proxy, use_api_key=use_api_key) is (missing != "dependency")
     report = json.loads(capsys.readouterr().out)
     expected = {"credentials": "login", "proxy": "--openai-proxy",
                 "explicit_blank": "--openai-proxy", "dependency": "uv sync"}
@@ -350,7 +391,8 @@ def test_doctor_skips_catalog_without_required_setup(doctor_catalog, monkeypatch
         assert result["default_model"] is None
         assert result["default_model_available"] is None
         hint = "OPENAI_API_KEY" if missing == "credentials" and source == "api_key" else expected[missing]
-        assert hint in result["message"]
+        selected = source == ("api_key" if use_api_key else "chatgpt_login")
+        assert (hint if selected else "not selected") in result["message"]
     factory.assert_not_called()
     models.assert_not_called()
     assert not (state_dir / ".lock").exists()
@@ -401,7 +443,7 @@ def test_doctor_forwards_state_directory_and_proxy(monkeypatch, tmp_path, proxy,
     if position == "local":
         arguments.extend(["--openai-proxy", proxy])
     assert main(arguments) == 0
-    check.assert_called_once_with(state_dir, proxy=proxy)
+    check.assert_called_once_with(state_dir, proxy=proxy, use_api_key=False)
 
 
 @pytest.mark.parametrize(("proxy", "position"), [
@@ -425,7 +467,7 @@ def test_notes_forwards_proxy_flag_or_none(monkeypatch, tmp_path, capsys, proxy,
     assert main(arguments) == 0
 
     generate_notes.assert_called_once_with(job, state_dir, imported=None,
-                                          manual=False, rebuild=False, proxy=proxy, order="both")
+                                          manual=False, rebuild=False, proxy=proxy, api_key=None, order="both")
     render.assert_called_once_with(job, rebuild=False, order="both")
     assert capsys.readouterr().err == zero_spending("notes")
 
@@ -453,23 +495,27 @@ def notes_batch(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("rebuild", [False, True])
-@pytest.mark.parametrize("position", ["global", "local"])
-def test_notes_batch_runs_in_order_with_options(notes_batch, tmp_path, rebuild, position, capsys):
+@pytest.mark.parametrize("position", ["global", "local", "between_jobs"])
+def test_notes_batch_runs_in_order_with_options(notes_batch, tmp_path, rebuild, position, capsys, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     jobs, generate, render, events = notes_batch
     jobs = jobs[::-1]
     state, proxy = tmp_path / "auth", "http://configured-proxy:8080"
     arguments = ["--state-dir", str(state)]
     if position == "global":
-        arguments.extend(["--openai-proxy", proxy])
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
     arguments.extend(["notes", *(str(job) for job in jobs)])
     if rebuild:
         arguments.append("--rebuild")
     if position == "local":
+        arguments.extend(["--api-key", "--openai-proxy", proxy])
+    elif position == "between_jobs":
+        arguments.insert(arguments.index(str(jobs[1])), "--api-key")
         arguments.extend(["--openai-proxy", proxy])
 
     assert main(arguments) == 0
     assert generate.call_args_list == [
-        call(job, state, imported=None, manual=False, rebuild=rebuild, proxy=proxy, order="both")
+        call(job, state, imported=None, manual=False, rebuild=rebuild, proxy=proxy, api_key="test-key", order="both")
         for job in jobs
     ]
     assert events == [(stage, job) for job in jobs for stage in ("notes", "render")]
@@ -491,7 +537,7 @@ def test_notes_single_rebuild_renders_completed_notes(notes_batch, tmp_path, imp
 
     assert main(arguments) == 0
     generate.assert_called_once_with(job, cli.Path(".shad-helper/auth"), imported=source,
-                                     manual=False, rebuild=True, proxy=None, order="both")
+                                     manual=False, rebuild=True, proxy=None, api_key=None, order="both")
     render.assert_called_once_with(job, rebuild=True, order="both")
     assert events == [("notes", job), ("render", job)]
     assert str(job / "notes/chronological" / "main.pdf") in capsys.readouterr().out
@@ -537,14 +583,14 @@ def test_notes_single_rebuild_does_not_render_automatic_handoff(notes_batch, cap
 def test_notes_manual_exports_each_handoff_without_rendering(notes_batch, count, rebuild, capsys):
     jobs, generate, render, events = notes_batch
     jobs = jobs[:count]
-    arguments = ["notes", *(str(job) for job in jobs), "--manual"]
+    arguments = ["notes", *(str(job) for job in jobs), "--manual", "--api-key"]
     if rebuild:
         arguments.append("--rebuild")
 
     assert main(arguments) == 0
     assert generate.call_args_list == [
         call(job, cli.Path(".shad-helper/auth"), imported=None, manual=True,
-             rebuild=rebuild, proxy=None, order="both") for job in jobs
+             rebuild=rebuild, proxy=None, api_key=None, order="both") for job in jobs
     ]
     assert events == [("notes", job) for job in jobs]
     render.assert_not_called()

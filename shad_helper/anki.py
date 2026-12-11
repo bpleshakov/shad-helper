@@ -206,7 +206,7 @@ def _prepare_notes(response, document, media_dir, identity, pdf_hash, *, start_p
 
 @record_run("anki")
 def generate_anki(job: Path, state_dir: Path, *, pdf: Path | None = None,
-                  rebuild: bool = False, proxy: str | None = None,
+                  rebuild: bool = False, proxy: str | None = None, api_key: str | None = None,
                   anki_collection: Path | None = None, minimum_position: int = 1,
                   client=None) -> Path:
     job = Path(job)
@@ -259,7 +259,7 @@ def generate_anki(job: Path, state_dir: Path, *, pdf: Path | None = None,
                     step["status"] = "cached"
                 else:
                     print(f"Generating Anki cards from {len(document)} PDF pages", flush=True)
-                    selected_client = client or PlanClient(state_dir, proxy=proxy)
+                    selected_client = client or PlanClient(state_dir, proxy=proxy, api_key=api_key)
                     diagnostics = job / "diagnostics" / "anki" / str(time.time_ns())
                     response = _generate(selected_client, frozen_pdf, len(document), lecture_sources,
                                          diagnostics, figure_assets)

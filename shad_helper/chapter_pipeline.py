@@ -89,9 +89,10 @@ def _policy():
 
 
 class ChapterPipeline:
-    def __init__(self, job, state_dir, *, proxy=None, rebuild=False, order="both"):
+    def __init__(self, job, state_dir, *, proxy=None, api_key=None, rebuild=False, order="both"):
         self.job, self.state_dir = Path(job).resolve(), state_dir
         self.proxy, self.rebuild = proxy, rebuild
+        self.api_key = api_key
         self.selection = order
         self.orders = note_orders(order)
         self.order = self.orders[0]
@@ -278,7 +279,7 @@ class ChapterPipeline:
             try:
                 if saved is not None:
                     if state is None:
-                        client = PlanClient(self.state_dir, proxy=self.proxy)
+                        client = PlanClient(self.state_dir, proxy=self.proxy, api_key=self.api_key)
                         state = notes.SharedEditionDrafts(self.job, deepcopy(self.outline), client, self.order)
                     with (chapter_assets(self.job, saved_assets, self.frames),
                           notes_display(self.progress, label, self.cancel), timed_step("chapter/" + base["id"])):
@@ -288,7 +289,7 @@ class ChapterPipeline:
                     continue
                 with chapter_assets(self.job, manifest, self.frames):
                     if state is None:
-                        client = PlanClient(self.state_dir, proxy=self.proxy)
+                        client = PlanClient(self.state_dir, proxy=self.proxy, api_key=self.api_key)
                         state = ChapterNotes(self.job, self.outline, client, contexts, self.order)
                         if len(self.orders) > 1:
                             logical = notes.SharedEditionDrafts(self.job, self.outlines[NoteOrder.LOGICAL],
