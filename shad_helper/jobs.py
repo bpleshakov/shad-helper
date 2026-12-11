@@ -203,14 +203,22 @@ def note_orders(selection: str) -> tuple[NoteOrder, ...]:
     return tuple(NoteOrder) if selection == "both" else (NoteOrder(selection),)
 
 
-def rendered_pdf(job: Path) -> Path:
-    pdf = NoteOrder.CHRONOLOGICAL.pdf(job)
+def rendered_pdf(job: Path, order: NoteOrder = NoteOrder.CHRONOLOGICAL) -> Path:
+    pdf = order.pdf(job)
     if not pdf.parent.exists():
-        old = job / "notes" / pdf.name
+        old = order.workspace(job) / "notes" / pdf.name
         if old.is_file() or old.with_name("main.pdf").is_file():
             pdf = old
     legacy = pdf.with_name("main.pdf")
     return legacy if not pdf.is_file() and legacy.is_file() else pdf
+
+
+def default_anki_pdf(job: Path) -> Path:
+    logical = rendered_pdf(job, NoteOrder.LOGICAL)
+    if logical.is_file():
+        return logical
+    chronological = rendered_pdf(job)
+    return chronological if chronological.is_file() else logical
 
 
 def write_json(path: Path, value: Any) -> None:

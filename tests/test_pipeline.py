@@ -11,7 +11,7 @@ import pymupdf
 import pytest
 
 from shad_helper import anki, pipeline
-from shad_helper.jobs import read_json, rendered_pdf, write_json
+from shad_helper.jobs import NoteOrder, read_json, write_json
 from shad_helper.run_diagnostics import record_run
 
 
@@ -56,7 +56,7 @@ def test_runs_all_stages_for_each_file_and_forwards_options(media, stages, tmp_p
                          vision_model="35b", vision_mode=mode, chapters=ANY),
             call.generate_notes(job, state, rebuild=True, proxy="http://localhost:8080", api_key="test-key", order="both"),
             call.render(job, rebuild=True, order="both"),
-            call.generate_anki(job, state, pdf=job / "notes/chronological" / "main.pdf", rebuild=True,
+            call.generate_anki(job, state, pdf=NoteOrder.LOGICAL.pdf(job), rebuild=True,
                                proxy="http://localhost:8080", api_key="test-key", anki_collection=collection,
                                minimum_position=1 if index == 0 else 103),
         ])
@@ -248,12 +248,13 @@ def test_batch_exports_real_independent_packages_with_disjoint_positions(
                         lambda job, state, **kwargs: job / "notes/chronological" / "main.tex")
 
     def render(job, **kwargs):
-        pdf = rendered_pdf(job)
-        pdf.parent.mkdir(parents=True)
-        with pymupdf.open() as document:
-            document.new_page().insert_text((24, 24), "Lecture notes")
-            document.save(pdf)
-        return pdf
+        for order in NoteOrder:
+            pdf = order.pdf(job)
+            pdf.parent.mkdir(parents=True)
+            with pymupdf.open() as document:
+                document.new_page().insert_text((24, 24), f"Lecture notes ({order})")
+                document.save(pdf)
+        return NoteOrder.CHRONOLOGICAL.pdf(job)
 
     monkeypatch.setattr(pipeline, "render", render)
     assert pipeline.run_pipeline(media[:2], tmp_path / "out", tmp_path / "auth",
@@ -264,6 +265,7 @@ def test_batch_exports_real_independent_packages_with_disjoint_positions(
     decks, guids, ranges = [], [], []
     for package in packages:
         report = read_json(package.with_name("report.json"))
+        assert report["source_pdf"] == str(NoteOrder.LOGICAL.pdf(package.parent.parent))
         decks.append(report["deck_id"])
         ranges.append(set(range(report["start_position"], report["end_position"] + 1)))
         with zipfile.ZipFile(package) as archive, sqlite3.connect(":memory:") as connection:

@@ -9,7 +9,7 @@ from pathlib import Path
 from .anki import generate_anki
 from .chapter_pipeline import ChapterPipeline
 from .extraction import extract
-from .jobs import note_orders, read_json
+from .jobs import default_anki_pdf, note_orders, read_json
 from .notes import generate_notes
 from .rendering import render
 from .run_diagnostics import chapter_overlap_seconds, diagnostic_run
@@ -70,6 +70,8 @@ def run_pipeline(media: list[Path], out: Path, state_dir: Path, *, language: str
                 pdf = render(job, rebuild=rebuild, order=order)
                 stage = "anki"
                 print(f"{label}: {stage}", flush=True)
+                if order == "both":
+                    pdf = default_anki_pdf(job)
                 package = generate_anki(job, state_dir, pdf=pdf, rebuild=rebuild, proxy=proxy, api_key=api_key,
                                         anki_collection=anki_collection,
                                         minimum_position=next_position)

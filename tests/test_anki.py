@@ -521,6 +521,23 @@ def test_invalid_position_floor_aborts_before_model_without_export(
     assert not (job / "checkpoints" / "anki.json").exists()
 
 
+@pytest.mark.parametrize("logical_path", ["notes/logical/lecture-logical.pdf", "logical/notes/main.pdf"])
+def test_anki_prefers_logical_pdf_and_honors_explicit_choice(job, client, logical_path):
+    chronological = write_pdf(job / "notes/chronological/lecture.pdf", "Chronological")
+    anki.generate_anki(job, job / "auth", client=client)
+    assert read_json(job / "anki/report.json")["source_pdf"] == str(chronological)
+
+    logical = write_pdf(job / logical_path, "Logical")
+    anki.generate_anki(job, job / "auth", client=client)
+    report = read_json(job / "anki/report.json")
+    assert report["source_pdf"] == str(logical)
+    assert report["pdf_sha256"] == hashlib.sha256(logical.read_bytes()).hexdigest()
+    assert client.complete.call_count == 2
+
+    anki.generate_anki(job, job / "auth", pdf=chronological, client=client)
+    assert read_json(job / "anki/report.json")["source_pdf"] == str(chronological)
+
+
 def test_source_pdf_bytes_are_authoritative_and_frozen_for_model(job, client, tmp_path):
     original = write_pdf(tmp_path / "manual.pdf", "Manually corrected PDF")
     source_bytes = original.read_bytes()

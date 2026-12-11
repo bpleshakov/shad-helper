@@ -515,7 +515,7 @@ def test_persistent_vision_subprocess_streams_existing_checkpoints(tmp_path, mon
     assert not any("%|" in line or "it/s]" in line for line in logs)
 
 
-@pytest.mark.parametrize("order", ["both", "logical"])
+@pytest.mark.parametrize("order", ["both", "logical", "chronological"])
 def test_completed_chapters_publish_renderable_pdf(lecture, monkeypatch, order):
     import shutil
 
@@ -525,17 +525,17 @@ def test_completed_chapters_publish_renderable_pdf(lecture, monkeypatch, order):
     simulate_vision(monkeypatch, illustration=True)
     monkeypatch.setattr(pipeline, "render", rendering.render)
     def anki(job, state, *, pdf, **kwargs):
-        expected = (job / "notes/logical" / f"{media.stem}-logical.pdf" if order == "logical"
-                    else job / "notes/chronological" / f"{media.stem}.pdf")
+        expected = (job / "notes/chronological" / f"{media.stem}.pdf" if order == "chronological"
+                    else job / "notes/logical" / f"{media.stem}-logical.pdf")
         assert pdf == expected
         assert pdf.read_bytes().startswith(b"%PDF")
         write_json(job / "anki/report.json", {"end_position": 1})
         return job / "anki" / f"{media.stem}.apkg"
     monkeypatch.setattr(pipeline, "generate_anki", anki)
     assert pipeline.run_pipeline([media], out, out, order=order)
-    assert (job / "notes/chronological" / f"{media.stem}.pdf").is_file() == (order == "both")
-    assert (job / "notes/logical/main.tex").is_file()
-    assert (job / "notes/logical" / f"{media.stem}-logical.pdf").is_file()
+    assert (job / "notes/chronological" / f"{media.stem}.pdf").is_file() == (order != "logical")
+    assert (job / "notes/logical/main.tex").is_file() == (order != "chronological")
+    assert (job / "notes/logical" / f"{media.stem}-logical.pdf").is_file() == (order != "chronological")
     report = read_json(job / "run-diagnostics.json")
     assert report["chapter_worker_overlap_seconds"] == chapter_overlap_seconds(report)
 

@@ -57,12 +57,13 @@ def parser() -> argparse.ArgumentParser:
     anki.add_argument("jobs", nargs="+", type=Path, metavar="JOB",
                       help="Project directories to process sequentially, in order")
     anki.add_argument("--pdf", type=Path,
-                      help="Input PDF for a single project (defaults to the rendered lecture PDF)")
+                      help="Input PDF for one project (default: logical PDF when available, otherwise chronological)")
     anki.add_argument("--rebuild", action="store_true",
                       help="Delete all Anki artifacts before generating a fresh deck")
     anki.add_argument("--anki-collection", type=Path,
                       help="Anki collection.anki2 to read positions from (default: unique local profile)")
-    run = commands.add_parser("run", help="Run extract, notes, render, and Anki for each recording")
+    run = commands.add_parser("run", help="Run extract, notes, render, and Anki for each recording",
+                              description="When generating both editions, Anki uses the logical PDF.")
     run.add_argument("media", nargs="+", type=Path, help="Audio files or lecture videos, in order")
     run.add_argument("--out", type=Path, required=True, help="Parent directory for separate jobs")
     run.add_argument("--start", type=float, default=0)

@@ -80,7 +80,7 @@ Later chapters can supply a more complete figure and update references in both e
 | Logical | `JOB/notes/logical/main.tex` | `JOB/notes/logical/<name>-logical.pdf` |
 
 Pass `--order chronological` or `--order logical` to generate a single edition.
-The full pipeline creates one `JOB/anki/<name>.apkg` from the chronological PDF
+The full pipeline creates one `JOB/anki/<name>.apkg` from the logical PDF
 when both are selected, or from the selected PDF in a single-edition run.
 The name comes from the recording's filename without its last extension, preserving
 spaces, punctuation, and case.
@@ -726,8 +726,9 @@ any project failed. Options apply to every project; `--pdf` requires a single
 project. Repeated destinations, including symlink aliases, are rejected before
 generation starts.
 
-The default input is `JOB/notes/chronological/<name>.pdf`. Older jobs with a
-chronological PDF directly under `JOB/notes/` also work. The command sends the complete PDF to
+By default, `anki` uses `JOB/notes/logical/<name>-logical.pdf`. If the logical PDF
+is missing, it uses the chronological PDF, including older exports under `JOB/notes/`.
+Use `--pdf` to select a specific PDF. The command sends the complete PDF to
 `gpt-6.3-astra` using the API key or ChatGPT login described above and the explicit
 OpenAI proxy. It includes text and page images. For generated lecture PDFs it also
 sends a catalog of the saved note blocks and their PDF page ranges to identify
@@ -780,9 +781,9 @@ proofs can be separate steps. The model may supply missing reasoning, marked
 **Дополнено моделью** in the affected answer and tagged `model_supplement`.
 Unresolved content is reported and tagged `needs_review`.
 
-New-card positions follow **first appearance in the PDF**, including order within
-a page. Generated lecture PDFs preserve the chronological chapter/block sequence;
-separately supplied PDFs define their own reading order. All cards belonging to
+New-card positions follow **first appearance in the selected PDF**, including order
+within a page. The logical edition groups related material by topic, while the
+chronological edition follows the lecture sequence. All cards belonging to
 one note share one position. Immediately before
 export, the command reads the local Anki collection, including its current WAL,
 without modifying it. The first note uses the next free position: the larger of

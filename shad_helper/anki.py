@@ -1,4 +1,4 @@
-"""Generate a resumable, chronologically ordered Anki package from a finished PDF."""
+"""Generate a resumable Anki package in the reading order of a finished PDF."""
 
 import hashlib
 import html
@@ -29,7 +29,14 @@ from .anki_sources import (
     write_sources_report,
 )
 from .auth import PlanAccessError
-from .jobs import export_stem, fingerprint, read_json, remove_artifacts, rendered_pdf, write_json
+from .jobs import (
+    default_anki_pdf,
+    export_stem,
+    fingerprint,
+    read_json,
+    remove_artifacts,
+    write_json,
+)
 from .openai_client import (
     DEFAULT_MODEL,
     DEFAULT_REASONING_EFFORT,
@@ -214,7 +221,7 @@ def generate_anki(job: Path, state_dir: Path, *, pdf: Path | None = None,
         remove_artifacts(job, ("checkpoints/anki.json", "anki", "diagnostics/anki"))
     if type(minimum_position) is not int or minimum_position < 1:
         raise ValueError("minimum_position must be a positive integer")
-    source = Path(pdf) if pdf is not None else rendered_pdf(job)
+    source = Path(pdf) if pdf is not None else default_anki_pdf(job)
     if not source.is_file():
         raise ValueError(f"Anki requires a finished PDF: {source}. Run render or use --pdf.")
     with source.open("rb") as stream:
